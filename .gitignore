@@ -4,3 +4,5 @@
 !Makefile
 !*.c
 !*.h
+# L1 reuses the AM tree restored from the L0 branch; upstream does not track it.
+/abstract-machine/
