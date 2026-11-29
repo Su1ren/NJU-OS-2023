@@ -1,17 +1,18 @@
 #include <common.h>
 
-static void os_init() {
-    pmm->init();
-}
+// 启动操作系统，完成 pmm 初始化
+static void os_init() { pmm->init(); }
 
 static void os_run() {
-    for (const char *s = "Hello World from CPU #*\n"; *s; s++) {
-        putch(*s == '*' ? '0' + cpu_current() : *s);
-    }
-    while (1) ;
+  for (const char *s = "Hello World from CPU #*\n"; *s; s++) {
+    putch(*s == '*' ? '0' + cpu_current() : *s);
+  }
+  while (1)
+    ;
 }
 
+// 定义操作系统模块
 MODULE_DEF(os) = {
     .init = os_init,
-    .run  = os_run,
+    .run = os_run,
 };
