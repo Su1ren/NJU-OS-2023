@@ -8,8 +8,8 @@
 
 // Include these definitions in os.h.
 
-// SCRATCH-STUB (to be replaced by the real design)
+// SCRATCH
 #include <common.h>
-struct spinlock { int dummy; };
-struct semaphore { int dummy; };
-struct task { int dummy; };
+struct spinlock { int v; };
+struct semaphore { int v; };
+struct task { int v; };
