@@ -383,8 +383,28 @@ static void pmm_init(void) {
   }
 }
 
+// L2 §2.3: pmm may be called from trap handlers, and the allocator itself is
+// not reentrant-safe against interrupts on the same CPU. Keep kalloc/kfree
+// lock-only, and close interrupts around the public entry points.
+static void *kalloc_safe(size_t size) {
+  bool i = ienabled();
+  iset(false);
+  void *ret = kalloc(size);
+  if (i)
+    iset(true);
+  return ret;
+}
+
+static void kfree_safe(void *ptr) {
+  bool i = ienabled();
+  iset(false);
+  kfree(ptr);
+  if (i)
+    iset(true);
+}
+
 MODULE_DEF(pmm) = {
     .init = pmm_init,
-    .alloc = kalloc,
-    .free = kfree,
+    .alloc = kalloc_safe,
+    .free = kfree_safe,
 };

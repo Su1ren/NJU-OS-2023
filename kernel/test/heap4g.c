@@ -18,6 +18,8 @@ Area heap;
 static int cpu;
 int cpu_current(void) { return cpu; }
 void putch(char ch) { putchar(ch); }
+bool ienabled(void) { return true; }
+void iset(bool enable) { (void)enable; }
 
 // Fill the heap with `size`-sized blocks, check each one, then release them
 // all. A NULL return is final: kalloc already drained every shard cache and
@@ -53,7 +55,7 @@ int main(void) {
   assert(base != MAP_FAILED);
   // Deliberately unaligned at both ends, like the AM heap.
   heap = (Area){base + 1, base + 1 + bytes};
-  os->init();
+  pmm->init();
 
   size_t huge0 = exhaust(HUGE);
   assert(huge0 > 0);

@@ -20,6 +20,8 @@ Area heap;
 static _Thread_local int cpu;
 int cpu_current(void) { return cpu; }
 void putch(char ch) { putchar(ch); }
+bool ienabled(void) { return true; }
+void iset(bool enable) { (void)enable; }
 
 static int threads = 1;
 static long rounds = 500000;
@@ -61,7 +63,7 @@ int main(int argc, char **argv) {
   unsigned char *storage = malloc(HEAP_MIB * MIB);
   assert(storage);
   heap = (Area){storage, storage + HEAP_MIB * MIB};
-  os->init();
+  pmm->init();
 
   pthread_t workers[MAX_CPUS];
   int ids[MAX_CPUS];

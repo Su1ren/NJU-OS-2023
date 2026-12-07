@@ -18,6 +18,10 @@ Area heap;
 static _Thread_local int cpu;
 int cpu_current(void) { return cpu; }
 void putch(char ch) { putchar(ch); }
+// Host shim for the L2 interrupt-safety wrappers: there is no local interrupt
+// state to save, and a thread can be preempted at any instruction.
+bool ienabled(void) { return true; }
+void iset(bool enable) { (void)enable; }
 
 typedef struct {
   unsigned char *ptr;
@@ -217,7 +221,9 @@ int main(void) {
   memset(storage, 0xcd, HEAP_SIZE + 2);
   heap = (Area){storage + 1, storage + 1 + HEAP_SIZE};
   shadow_reset();
-  os->init();
+  // Call the pmm entry point directly: this harness must not depend on os.c,
+  // which under L2 also brings up kmt and the scheduler.
+  pmm->init();
 
   check_boundaries();
   size_t large_count = exhaust(MAX_REQUEST);
