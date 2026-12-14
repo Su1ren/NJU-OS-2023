@@ -1,7 +1,6 @@
 // 操作系统事件服务中心
-#include <os.h>
-
 #define DEBUG_LOCAL
+#include <os.h>
 
 #ifdef DEBUG_LOCAL
 static spinlock_t step4_a, step4_b;
