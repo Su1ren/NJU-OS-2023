@@ -16,6 +16,8 @@ bool task_check(task_t *t) {
     return false;
   if (t->last_cpu < -1 || t->last_cpu >= MAX_CPU)
     return false;
+  if (t->cpu_seen_mask & ~((1u << MAX_CPU) - 1u))
+    return false;
   if (t->on_runq && t->in_waitq)
     return false;
   if (t->state == TASK_RUNNING && !t->on_cpu)
@@ -228,6 +230,7 @@ static void kmt_init(void) {
     idle->in_waitq = false;
     idle->is_idle = true;
     idle->last_cpu = i;
+    idle->cpu_seen_mask = 1u << i;
     idle->stack_base = NULL;
     idle->kstack = RANGE(NULL, NULL);
     idle->runq_next = NULL;
@@ -256,6 +259,7 @@ static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
   task->in_waitq = false;
   task->is_idle = false;
   task->last_cpu = -1;
+  task->cpu_seen_mask = 0;
   task->magic = TASK_MAGIC;
   task->stack_base = pmm->alloc(KSTACK_SIZE);
   panic_on(!task->stack_base, "kmt_create: failed to allocate stack");
@@ -323,16 +327,19 @@ static void kmt_teardown(task_t *task) {
 // 调用方必须持有 sched_lock。on_cpu == 1 的线程说明其原宿主核刚切走、
 // 尚未在下一次 trap 中彻底离开其内核栈，任何 CPU 都不得恢复它。
 static task_t *pick_next_available_runnable(int cpu) {
-  // 优先选上次不在本核运行的线程，确保多核下线程能主动跨核迁移
-  // （Hard Test 要求每个线程最终跑遍每一颗 CPU）；否则回退到普通 FIFO。
-  for (int pass = 0; pass < 2; pass++) {
+  unsigned int bit = 1u << cpu;
+  // 优先选从未在本核运行过的线程（保证 Hard Test 跨核全覆盖），其次避开
+  // 上次就在本核运行的线程，最后回退到普通 FIFO。
+  for (int pass = 0; pass < 3; pass++) {
     for (task_t *task = runq_head; task; task = task->runq_next) {
-      if (task->state == TASK_RUNNABLE && !task->on_cpu) {
-        if (pass == 0 && task->last_cpu == cpu)
-          continue;
-        runq_remove_locked(task);
-        return task;
-      }
+      if (task->state != TASK_RUNNABLE || task->on_cpu)
+        continue;
+      if (pass == 0 && (task->cpu_seen_mask & bit))
+        continue;
+      if (pass == 1 && task->last_cpu == cpu)
+        continue;
+      runq_remove_locked(task);
+      return task;
     }
   }
   return NULL;
@@ -378,6 +385,7 @@ static Context *kmt_schedule(Event ev, Context *ctx) {
   }
   next->state = TASK_RUNNING;
   next->last_cpu = cpu;
+  next->cpu_seen_mask |= 1u << cpu;
   c->current = next;
   panic_on(!task_check(next), "kmt_schedule: invalid next task");
 
