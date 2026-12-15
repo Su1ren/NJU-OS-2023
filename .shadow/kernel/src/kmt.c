@@ -37,7 +37,7 @@ bool task_check(task_t *t) {
 bool sane_context(task_t *t, Context *ctx) {
   if (!ctx || (uintptr_t)ctx % _Alignof(Context))
     return false;
-  if ((ctx->cs & 3) != 0) // 必须是 ring 0
+  if (ctx->cs != KERNEL_CS) // 必须是内核代码段
     return false;
 #if __x86_64__
   // 检查上下文的 RIP、RFLAGS、RSP 是否合理
@@ -48,7 +48,7 @@ bool sane_context(task_t *t, Context *ctx) {
     return false;
 #endif
   if (!t)
-    return false;
+    return true; // 仅做基础检查（线程子系统尚未初始化时）
   if (!t->is_idle) {
     uintptr_t c = (uintptr_t)ctx;
     if (c < (uintptr_t)t->kstack.start || c >= (uintptr_t)t->kstack.end)

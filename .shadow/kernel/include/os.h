@@ -19,11 +19,13 @@
 #endif
 
 #define MAX_CPU 8
+#define MAX_IRQ 32
 #define KSTACK_SIZE 8192
 #define STACK_CANARY 0xdeadbeefcafebabeULL
 #define TASK_MAGIC 0x5441534bU
 #define TASK_POISON 0xdeadbeefU
 #define EFLAGS_IF (1u << 9)
+#define KERNEL_CS 0x08
 
 enum task_state {
   TASK_UNUSED = 0,
@@ -50,6 +52,7 @@ struct task {
 };
 
 bool task_check(task_t *task);
+// t == NULL 时只做 Context 基础合法性检查（步骤 5 尚无线程控制块）。
 bool sane_context(task_t *t, Context *ctx);
 bool check_stack_canary(task_t *t);
 
@@ -75,4 +78,13 @@ struct semaphore {
   spinlock_t lock;     // 保护信号量的锁
 };
 
+typedef struct irq {
+  int seq;           // 中断序号
+  int event;         // 中断事件类型
+  handler_t handler; // 中断处理函数
+} irq_t;
+
 extern percpu_t percpu[MAX_CPU];
+// IRQ 回调表（按 seq 升序存放，启动期注册完毕后只读）
+extern irq_t irqs[MAX_IRQ];
+extern int irq_count;
