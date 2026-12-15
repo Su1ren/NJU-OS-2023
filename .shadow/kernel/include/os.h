@@ -46,6 +46,7 @@ struct task {
   bool on_runq;  // 是否在全局就绪队列
   bool in_waitq; // 是否在某个 sem wait 队列中
   bool is_idle;  // per-CPU idle
+  int last_cpu;  // 上次运行的 CPU 编号（-1 表示尚未运行），用于跨核迁移
   void *stack_base;
   Area kstack;
   struct task *runq_next;

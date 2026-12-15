@@ -14,6 +14,8 @@ bool task_check(task_t *t) {
     return false;
   if ((unsigned)t->state > TASK_DEAD)
     return false;
+  if (t->last_cpu < -1 || t->last_cpu >= MAX_CPU)
+    return false;
   if (t->on_runq && t->in_waitq)
     return false;
   if (t->state == TASK_RUNNING && !t->on_cpu)
@@ -225,6 +227,7 @@ static void kmt_init(void) {
     idle->on_runq = false;
     idle->in_waitq = false;
     idle->is_idle = true;
+    idle->last_cpu = i;
     idle->stack_base = NULL;
     idle->kstack = RANGE(NULL, NULL);
     idle->runq_next = NULL;
@@ -252,6 +255,7 @@ static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
   task->on_runq = false;
   task->in_waitq = false;
   task->is_idle = false;
+  task->last_cpu = -1;
   task->magic = TASK_MAGIC;
   task->stack_base = pmm->alloc(KSTACK_SIZE);
   panic_on(!task->stack_base, "kmt_create: failed to allocate stack");
@@ -318,11 +322,17 @@ static void kmt_teardown(task_t *task) {
 // 从全局就绪队列挑选第一个 state == RUNNABLE 且 on_cpu == 0 的线程。
 // 调用方必须持有 sched_lock。on_cpu == 1 的线程说明其原宿主核刚切走、
 // 尚未在下一次 trap 中彻底离开其内核栈，任何 CPU 都不得恢复它。
-static task_t *pick_next_available_runnable(void) {
-  for (task_t *task = runq_head; task; task = task->runq_next) {
-    if (task->state == TASK_RUNNABLE && !task->on_cpu) {
-      runq_remove_locked(task);
-      return task;
+static task_t *pick_next_available_runnable(int cpu) {
+  // 优先选上次不在本核运行的线程，确保多核下线程能主动跨核迁移
+  // （Hard Test 要求每个线程最终跑遍每一颗 CPU）；否则回退到普通 FIFO。
+  for (int pass = 0; pass < 2; pass++) {
+    for (task_t *task = runq_head; task; task = task->runq_next) {
+      if (task->state == TASK_RUNNABLE && !task->on_cpu) {
+        if (pass == 0 && task->last_cpu == cpu)
+          continue;
+        runq_remove_locked(task);
+        return task;
+      }
     }
   }
   return NULL;
@@ -333,7 +343,8 @@ static Context *kmt_schedule(Event ev, Context *ctx) {
   (void)ev;
   (void)ctx;
   kmt->spin_lock(&sched_lock);
-  percpu_t *c = &percpu[cpu_current()];
+  int cpu = cpu_current();
+  percpu_t *c = &percpu[cpu];
 
   // 1. 本核已运行在新线程栈上，释放上一次被切走线程的栈占用。
   if (c->prev) {
@@ -351,7 +362,7 @@ static Context *kmt_schedule(Event ev, Context *ctx) {
   }
 
   // 3. 挑选下一个可运行线程；没有则退回本核专属 idle。
-  task_t *next = pick_next_available_runnable();
+  task_t *next = pick_next_available_runnable(cpu);
   if (!next) {
     next = c->idle;
   }
@@ -366,6 +377,7 @@ static Context *kmt_schedule(Event ev, Context *ctx) {
     next->on_cpu = true;
   }
   next->state = TASK_RUNNING;
+  next->last_cpu = cpu;
   c->current = next;
   panic_on(!task_check(next), "kmt_schedule: invalid next task");
 
