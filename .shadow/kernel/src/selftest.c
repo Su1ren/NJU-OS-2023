@@ -118,6 +118,7 @@ static void step4_init(void) {
 
 static spinlock_t step5_log_lock;
 static volatile unsigned long step5_timer_ticks[MAX_CPU];
+static volatile unsigned long step5_probe_calls[MAX_CPU];
 static volatile unsigned long step5_dummy_calls[MAX_CPU];
 static volatile unsigned long step5_other_events[MAX_CPU];
 static volatile int step5_timer_seen[MAX_CPU];
@@ -134,12 +135,27 @@ static Context *step5_timer_counter(Event ev, Context *ctx) {
   return NULL;
 }
 
+// 与 timer_counter 同 seq=0 的探针回调：验证同 seq 不会被覆盖。
+static Context *step5_seq0_probe(Event ev, Context *ctx) {
+  panic_on(ev.event != EVENT_IRQ_TIMER,
+           "step5: seq0 probe got non-timer event");
+  panic_on(ienabled(), "step5: seq0 probe with interrupts enabled");
+  int c = cpu_current();
+  panic_on(c < 0 || c >= MAX_CPU, "step5: invalid CPU in seq0 probe");
+  step5_probe_calls[c]++;
+  return NULL;
+}
+
 static Context *step5_dummy_return_self(Event ev, Context *ctx) {
   panic_on(ienabled(), "step5: dummy handler with interrupts enabled");
   panic_on(!ctx, "step5: dummy handler got NULL context");
   int c = cpu_current();
   panic_on(c < 0 || c >= MAX_CPU, "step5: invalid CPU in dummy handler");
   step5_dummy_calls[c]++;
+
+  // 两个 seq=0 的回调都必须在 INT_MAX 的兜底回调之前执行完毕
+  panic_on(step5_probe_calls[c] != step5_timer_ticks[c],
+           "step5: same-seq handlers not both executed before dummy");
 
   if (ev.event == EVENT_IRQ_TIMER) {
     // seq=0 的 timer_counter 必须先于 seq=INT_MAX 的兜底回调执行
@@ -158,19 +174,22 @@ static Context *step5_dummy_return_self(Event ev, Context *ctx) {
 static void step5_init(void) {
   for (int i = 0; i < MAX_CPU; i++) {
     step5_timer_ticks[i] = 0;
+    step5_probe_calls[i] = 0;
     step5_dummy_calls[i] = 0;
     step5_other_events[i] = 0;
     step5_timer_seen[i] = 0;
   }
   kmt->spin_init(&step5_log_lock, "step5 log");
 
-  // 故意先注册 INT_MAX 的兜底回调，再注册 seq=0 的 timer 回调，
-  // 以验证 os_on_irq 不是按下标存储，而是按 seq 升序插入。
+  // 故意先注册 INT_MAX 的兜底回调，再注册两个 seq=0 的 timer 回调：
+  // 验证 os_on_irq 按 seq 升序插入，且同 seq 的多个回调互不覆盖。
   os->on_irq(STEP5_INT_MAX, EVENT_NULL, step5_dummy_return_self);
   os->on_irq(0, EVENT_IRQ_TIMER, step5_timer_counter);
+  os->on_irq(0, EVENT_IRQ_TIMER, step5_seq0_probe);
 
-  panic_on(irq_count != 2, "step5_init: irq_count mismatch");
-  panic_on(irqs[0].seq != 0 || irqs[1].seq != STEP5_INT_MAX,
+  panic_on(irq_count != 3, "step5_init: irq_count mismatch");
+  panic_on(irqs[0].seq != 0 || irqs[1].seq != 0 ||
+               irqs[2].seq != STEP5_INT_MAX,
            "step5_init: irq table is not sorted by seq");
 }
 
@@ -185,11 +204,13 @@ static void step5_run(void) {
     unsigned long ticks = step5_timer_ticks[c];
     if (ticks >= last_report + STEP5_REPORT_EVERY) {
       kmt->spin_lock(&step5_log_lock);
-      printf("[step5] CPU#%d timer=%lu dummy=%lu other=%lu\n", c, ticks,
+      printf("[step5] CPU#%d timer=%lu probe=%lu dummy=%lu other=%lu\n", c,
+             ticks, (unsigned long)step5_probe_calls[c],
              (unsigned long)step5_dummy_calls[c],
              (unsigned long)step5_other_events[c]);
       kmt->spin_unlock(&step5_log_lock);
       last_report = ticks;
+      yield(); // 顺便验证 EVENT_YIELD 同样被兜底回调原样返回、不触发 timer 回调
     }
   }
 }
