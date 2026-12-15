@@ -1,7 +1,7 @@
 // 本地调试/自测：按 SELFTEST_STEP 选择要验收的步骤
 #include <os.h>
-#include <selftest.h>
 #include <devices.h>
+#include <selftest.h>
 
 #if defined(DEBUG_LOCAL) && !defined(SELFTEST_STEP)
 #define SELFTEST_STEP 10
