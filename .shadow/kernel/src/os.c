@@ -17,13 +17,13 @@ static void os_init() {
 static void os_run() {
   panic_on(cpu_current() < 0 || cpu_current() >= MAX_CPU,
            "os_run: invalid CPU id");
+  // 本核启动执行流即专属 idle 线程体：开中断并持续 yield，
+  // 让 kmt_schedule 有机会按照全局队列调度/迁移线程。
+  iset(true);
   selftest_run();
-  for (const char *s = "Hello World from CPU #*\n"; *s; s++) {
-    putch(*s == '*' ? '0' + cpu_current() : *s);
+  while (1) {
+    yield();
   }
-
-  while (1)
-    ;
 }
 
 static Context *os_trap(Event ev, Context *context) {

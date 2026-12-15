@@ -3,7 +3,7 @@
 #include <selftest.h>
 
 #if defined(DEBUG_LOCAL) && !defined(SELFTEST_STEP)
-#define SELFTEST_STEP 6
+#define SELFTEST_STEP 7
 #endif
 
 #if defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
@@ -96,13 +96,10 @@ static void step4_run(void) {
     ;
 }
 
-static Context *step4_dummy_return_self(Event ev, Context *ctx) { return ctx; }
-
 static void step4_init(void) {
   kmt->spin_init(&step4_a, "step4_a");
   kmt->spin_init(&step4_b, "step4_b");
-  // 阶段 2 会开中断，时钟/设备中断需要一个兜底回调原样返回现场。
-  os->on_irq(0x7fffffff, EVENT_NULL, step4_dummy_return_self);
+  // 时钟/设备中断与抢占由 kmt 注册的上下文保存 + 调度回调处理。
 }
 
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
@@ -150,7 +147,7 @@ static Context *step5_seq0_probe(Event ev, Context *ctx) {
   return NULL;
 }
 
-static Context *step5_dummy_return_self(Event ev, Context *ctx) {
+static Context *step5_event_probe(Event ev, Context *ctx) {
   panic_on(ienabled(), "step5: dummy handler with interrupts enabled");
   panic_on(!ctx, "step5: dummy handler got NULL context");
   int c = cpu_current();
@@ -172,7 +169,7 @@ static Context *step5_dummy_return_self(Event ev, Context *ctx) {
     step5_other_events[c]++;
   }
   step5_timer_seen[c] = 0;
-  return ctx;
+  return NULL; // 仅作顺序/过滤探针，Context 由 kmt_schedule 返回
 }
 
 static void step5_init(void) {
@@ -185,18 +182,20 @@ static void step5_init(void) {
   }
   kmt->spin_init(&step5_log_lock, "step5 log");
 
-  // 故意先注册 INT_MAX 的兜底回调，再注册两个 seq=0 的 timer 回调：
+  // 故意先注册接近 INT_MAX 的事件探针，再注册两个 seq=0 的 timer 回调：
   // 验证 os_on_irq 按 seq 升序插入，且同 seq 的多个回调互不覆盖。
-  os->on_irq(STEP5_INT_MAX, EVENT_NULL, step5_dummy_return_self);
+  // 真正的 Context 返回者由 kmt_schedule（IRQ_SEQ_MAX）承担。
+  os->on_irq(STEP5_INT_MAX - 1, EVENT_NULL, step5_event_probe);
   os->on_irq(0, EVENT_IRQ_TIMER, step5_timer_counter);
   os->on_irq(0, EVENT_IRQ_TIMER, step5_seq0_probe);
 
-  // 步骤 6 起 kmt->init() 会在最前面挂上上下文保存回调，因此检查 step5
-  // 自己的三项仍按 seq 升序排在最后。
-  panic_on(irq_count < 3, "step5_init: irq_count mismatch");
-  int base = irq_count - 3;
-  panic_on(irqs[base].seq != 0 || irqs[base + 1].seq != 0 ||
-               irqs[base + 2].seq != STEP5_INT_MAX,
+  // 步骤 7 起 kmt->init() 还会注册 IRQ_SEQ_MAX 的调度回调。
+  panic_on(irq_count < 5, "step5_init: irq_count mismatch");
+  int base = irq_count - 5;
+  panic_on(irqs[base].seq != IRQ_SEQ_MIN ||
+               irqs[base + 1].seq != 0 || irqs[base + 2].seq != 0 ||
+               irqs[base + 3].seq != STEP5_INT_MAX - 1 ||
+               irqs[base + 4].seq != STEP5_INT_MAX,
            "step5_init: irq table is not sorted by seq");
 }
 
@@ -233,23 +232,25 @@ static void step5_run(void) {
 // ---------------------------------------------------------------------------
 
 static task_t step6_task;
-static char step6_expect = '0';
-static int step6_count;
+static int step6_count0, step6_countA, step6_printed;
 static bool step6_done;
 
 static void step6_emit(char ch) {
   iset(false);
   if (!step6_done) {
-    panic_on(ch != step6_expect, "step6: os_run/A output not alternating");
-    step6_expect = (ch == '0') ? 'A' : '0';
-    step6_count++;
-    putch(ch);
-    if (step6_count % 16 == 0) {
-      putch('\n');
+    if (ch == '0')
+      step6_count0++;
+    else
+      step6_countA++;
+    if (step6_printed < 32) {
+      putch(ch);
+      step6_printed++;
+      if (step6_printed % 16 == 0)
+        putch('\n');
     }
-    if (step6_count >= 32) {
+    if (step6_count0 >= 16 && step6_countA >= 16) {
       step6_done = true;
-      putstr("[step6] PASS: os_run <-> A alternating\n");
+      putstr("[step6] PASS: os_run and A both ran under kmt scheduler\n");
     }
   }
   iset(true);
@@ -263,27 +264,8 @@ static void step6_task_entry(void *arg) {
   }
 }
 
-// 最简轮转切换器：只在 EVENT_YIELD 时于本核 idle（os->run 现场）和 A 之间交替。
-// 时钟中断等其它事件原样返回当前现场，保证交替序列的确定性。
-static Context *step6_schedule(Event ev, Context *ctx) {
-  int c = cpu_current();
-  panic_on(c < 0 || c >= MAX_CPU, "step6_schedule: invalid CPU");
-  percpu_t *cpu = &percpu[c];
-  panic_on(!cpu->current, "step6_schedule: context_save did not run");
-
-  if (c != 0 || ev.event != EVENT_YIELD) {
-    return cpu->current->context;
-  }
-
-  task_t *next = (cpu->current == cpu->idle) ? &step6_task : cpu->idle;
-  panic_on(!next->context, "step6_schedule: next task has NULL context");
-  panic_on(!sane_context(next, next->context),
-           "step6_schedule: invalid next context");
-  cpu->current = next;
-  return next->context;
-}
-
 static void step6_init(void) {
+  panic_on(cpu_count() != 1, "step6_init: requires smp=1");
   panic_on(kmt->create(&step6_task, "A", step6_task_entry, NULL) != 0,
            "step6_init: create A failed");
   panic_on(!task_check(&step6_task), "step6_init: invalid task A");
@@ -304,7 +286,6 @@ static void step6_init(void) {
              "step6_init: teardown did not release stack");
   }
 
-  os->on_irq(IRQ_SEQ_MAX, EVENT_NULL, step6_schedule);
 }
 
 static void step6_run(void) {
@@ -321,6 +302,77 @@ static void step6_run(void) {
   }
 }
 
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
+
+// ---------------------------------------------------------------------------
+// 步骤 7：SMP 抢占式调度器与 Hard Test 跨核迁移验收
+//
+// 16 个混合线程（偶数纯计算、奇数高频 yield）跑在 smp=4 上，2.5 秒后由
+// 监控线程断言每个线程的 seen_cpus 掩码都覆盖全部 CPU。
+// ---------------------------------------------------------------------------
+
+#define STEP7_NTASKS 16
+#define STEP7_TEST_US 2500000ULL
+
+static task_t step7_tasks[STEP7_NTASKS];
+static task_t step7_monitor_task;
+static unsigned int step7_seen[STEP7_NTASKS];
+
+static void step7_worker(void *arg) {
+  int tid = (int)(uintptr_t)arg;
+  panic_on(tid < 0 || tid >= STEP7_NTASKS, "step7_worker: bad tid");
+  for (;;) {
+    __atomic_fetch_or(&step7_seen[tid], 1u << cpu_current(),
+                      __ATOMIC_RELAXED);
+    if (tid & 1) {
+      yield();
+    } else {
+      // 纯计算线程：不主动 yield，仅靠时钟中断抢占并发生迁移。
+      for (volatile int i = 0; i < 10000; i++) {
+      }
+    }
+  }
+}
+
+static void step7_monitor(void *arg) {
+  (void)arg;
+  uint64_t start = io_read(AM_TIMER_UPTIME).us;
+  for (;;) {
+    yield();
+    if (io_read(AM_TIMER_UPTIME).us < start + STEP7_TEST_US) {
+      continue;
+    }
+    int ncpu = cpu_count();
+    unsigned int full = (1u << ncpu) - 1;
+    bool ok = true;
+    for (int i = 0; i < STEP7_NTASKS; i++) {
+      unsigned int seen =
+          __atomic_load_n(&step7_seen[i], __ATOMIC_ACQUIRE);
+      if (seen != full) {
+        ok = false;
+        klog("step7: task %d only saw mask 0x%x (want 0x%x)", i, seen, full);
+      }
+    }
+    panic_on(!ok, "step7: cross-CPU migration coverage failed");
+    printf("[step7] PASS: %d tasks covered all %d CPUs\n", STEP7_NTASKS, ncpu);
+    for (;;) {
+      yield();
+    }
+  }
+}
+
+static void step7_init(void) {
+  for (int i = 0; i < STEP7_NTASKS; i++) {
+    step7_seen[i] = 0;
+    panic_on(kmt->create(&step7_tasks[i], "step7", step7_worker,
+                         (void *)(uintptr_t)i) != 0,
+             "step7_init: create worker failed");
+  }
+  panic_on(kmt->create(&step7_monitor_task, "step7-mon", step7_monitor,
+                       NULL) != 0,
+           "step7_init: create monitor failed");
+}
+
 #endif
 
 void selftest_init(void) {
@@ -330,6 +382,8 @@ void selftest_init(void) {
   step5_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
   step6_init();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
+  step7_init();
 #endif
 }
 
@@ -340,5 +394,7 @@ void selftest_run(void) {
   step5_run();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
   step6_run();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
+  // 步骤 7 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
 #endif
 }

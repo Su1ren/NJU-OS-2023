@@ -4,6 +4,8 @@
 percpu_t percpu[MAX_CPU];
 static spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
 static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
+static Context *kmt_schedule(Event ev, Context *ctx);
+
 // 三个纯谓词检查器：调用方负责 panic_on(!...)。
 // task_check 只在“一次状态迁移已经完成、且处于锁内”时调用。
 // 检查线程控制块的基本一致性。
@@ -188,8 +190,7 @@ static Context *kmt_context_save(Event ev, Context *ctx) {
     c->current = c->idle;
   }
   c->current->context = ctx;
-  panic_on(!sane_context(c->current, ctx),
-           "kmt_context_save: invalid context");
+  panic_on(!sane_context(c->current, ctx), "kmt_context_save: invalid context");
   // 校验 c->current 的栈底 canary 是否完好
   panic_on(!check_stack_canary(c->current), "kmt_context_save: stack overflow");
   return NULL;
@@ -233,8 +234,9 @@ static void kmt_init(void) {
     c->idle = idle;
   }
 
-  // 上下文保存必须排在最前（步骤 7 的调度回调将排在 INT_MAX）。
+  // 上下文保存必须排在最前，调度选择排在最后。
   os->on_irq(IRQ_SEQ_MIN, EVENT_NULL, kmt_context_save);
+  os->on_irq(IRQ_SEQ_MAX, EVENT_NULL, kmt_schedule);
 }
 
 static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
@@ -311,6 +313,67 @@ static void kmt_teardown(task_t *task) {
   if (stack) {
     pmm->free(stack);
   }
+}
+
+// 从全局就绪队列挑选第一个 state == RUNNABLE 且 on_cpu == 0 的线程。
+// 调用方必须持有 sched_lock。on_cpu == 1 的线程说明其原宿主核刚切走、
+// 尚未在下一次 trap 中彻底离开其内核栈，任何 CPU 都不得恢复它。
+static task_t *pick_next_available_runnable(void) {
+  for (task_t *task = runq_head; task; task = task->runq_next) {
+    if (task->state == TASK_RUNNABLE && !task->on_cpu) {
+      runq_remove_locked(task);
+      return task;
+    }
+  }
+  return NULL;
+}
+
+// 调度器回调：注册在 (IRQ_SEQ_MAX, EVENT_NULL)，每次 trap 末尾执行。
+static Context *kmt_schedule(Event ev, Context *ctx) {
+  (void)ev;
+  (void)ctx;
+  kmt->spin_lock(&sched_lock);
+  percpu_t *c = &percpu[cpu_current()];
+
+  // 1. 本核已运行在新线程栈上，释放上一次被切走线程的栈占用。
+  if (c->prev) {
+    c->prev->on_cpu = false;
+    c->prev = NULL;
+  }
+
+  task_t *cur = c->current;
+  panic_on(!cur, "kmt_schedule: no current task");
+
+  // 2. 当前线程若只是被抢占/主动 yield（仍为 RUNNING），放回队尾。
+  if (cur != c->idle && cur->state == TASK_RUNNING) {
+    cur->state = TASK_RUNNABLE;
+    runq_enqueue_locked(cur);
+  }
+
+  // 3. 挑选下一个可运行线程；没有则退回本核专属 idle。
+  task_t *next = pick_next_available_runnable();
+  if (!next) {
+    next = c->idle;
+  }
+
+  // 4. 交接栈保护所有权：cur 的 on_cpu 保持到本核下一次 trap 开头才清零。
+  if (next != cur) {
+    if (cur != c->idle) {
+      c->prev = cur;
+    } else {
+      cur->on_cpu = false;
+    }
+    next->on_cpu = true;
+  }
+  next->state = TASK_RUNNING;
+  c->current = next;
+  panic_on(!task_check(next), "kmt_schedule: invalid next task");
+
+  kmt->spin_unlock(&sched_lock);
+
+  panic_on(!sane_context(next, next->context),
+           "kmt_schedule: invalid next context");
+  return next->context;
 }
 
 MODULE_DEF(kmt) = {
