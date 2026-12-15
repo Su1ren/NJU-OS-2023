@@ -96,9 +96,15 @@ static void step4_run(void) {
     ;
 }
 
+static Context *step4_dummy_return_self(Event ev, Context *ctx) {
+  return ctx;
+}
+
 static void step4_init(void) {
   kmt->spin_init(&step4_a, "step4_a");
   kmt->spin_init(&step4_b, "step4_b");
+  // 阶段 2 会开中断，时钟/设备中断需要一个兜底回调原样返回现场。
+  os->on_irq(0x7fffffff, EVENT_NULL, step4_dummy_return_self);
 }
 
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
