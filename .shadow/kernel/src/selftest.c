@@ -3,7 +3,7 @@
 #include <selftest.h>
 
 #if defined(DEBUG_LOCAL) && !defined(SELFTEST_STEP)
-#define SELFTEST_STEP 7
+#define SELFTEST_STEP 8
 #endif
 
 #if defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
@@ -192,8 +192,8 @@ static void step5_init(void) {
   // 步骤 7 起 kmt->init() 还会注册 IRQ_SEQ_MAX 的调度回调。
   panic_on(irq_count < 5, "step5_init: irq_count mismatch");
   int base = irq_count - 5;
-  panic_on(irqs[base].seq != IRQ_SEQ_MIN ||
-               irqs[base + 1].seq != 0 || irqs[base + 2].seq != 0 ||
+  panic_on(irqs[base].seq != IRQ_SEQ_MIN || irqs[base + 1].seq != 0 ||
+               irqs[base + 2].seq != 0 ||
                irqs[base + 3].seq != STEP5_INT_MAX - 1 ||
                irqs[base + 4].seq != STEP5_INT_MAX,
            "step5_init: irq table is not sorted by seq");
@@ -285,7 +285,6 @@ static void step6_init(void) {
     panic_on(unused[i].stack_base != NULL,
              "step6_init: teardown did not release stack");
   }
-
 }
 
 static void step6_run(void) {
@@ -322,8 +321,7 @@ static void step7_worker(void *arg) {
   int tid = (int)(uintptr_t)arg;
   panic_on(tid < 0 || tid >= STEP7_NTASKS, "step7_worker: bad tid");
   for (;;) {
-    __atomic_fetch_or(&step7_seen[tid], 1u << cpu_current(),
-                      __ATOMIC_RELAXED);
+    __atomic_fetch_or(&step7_seen[tid], 1u << cpu_current(), __ATOMIC_RELAXED);
     if (tid & 1) {
       yield();
     } else {
@@ -346,8 +344,7 @@ static void step7_monitor(void *arg) {
     unsigned int full = (1u << ncpu) - 1;
     bool ok = true;
     for (int i = 0; i < STEP7_NTASKS; i++) {
-      unsigned int seen =
-          __atomic_load_n(&step7_seen[i], __ATOMIC_ACQUIRE);
+      unsigned int seen = __atomic_load_n(&step7_seen[i], __ATOMIC_ACQUIRE);
       if (seen != full) {
         ok = false;
         klog("step7: task %d only saw mask 0x%x (want 0x%x)", i, seen, full);
@@ -368,9 +365,71 @@ static void step7_init(void) {
                          (void *)(uintptr_t)i) != 0,
              "step7_init: create worker failed");
   }
-  panic_on(kmt->create(&step7_monitor_task, "step7-mon", step7_monitor,
-                       NULL) != 0,
+  panic_on(kmt->create(&step7_monitor_task, "step7-mon", step7_monitor, NULL) !=
+               0,
            "step7_init: create monitor failed");
+}
+
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 8)
+
+// ---------------------------------------------------------------------------
+// 步骤 8：可睡眠信号量验收
+// 初始值 1 的信号量当作睡眠互斥锁，8 个线程在 smp=4 下执行
+// “读 shared → 持锁 yield() 放大竞争窗口 → 写回”的非原子累加，断言零丢失。
+// ---------------------------------------------------------------------------
+
+#define STEP8_NTHREADS 8
+#define STEP8_ITERS 1000
+#define STEP8_EXPECTED (STEP8_NTHREADS * STEP8_ITERS)
+
+static sem_t step8_lock;
+static task_t step8_tasks[STEP8_NTHREADS];
+static task_t step8_monitor_task;
+static int step8_shared;
+static int step8_done;
+
+static void step8_worker(void *arg) {
+  (void)arg;
+  for (int i = 0; i < STEP8_ITERS; i++) {
+    kmt->sem_wait(&step8_lock);
+    int v = step8_shared;
+    yield(); // 持锁让出 CPU，放大并发交错以暴露互斥失效
+    step8_shared = v + 1;
+    kmt->sem_signal(&step8_lock);
+    yield();
+  }
+  __atomic_add_fetch(&step8_done, 1, __ATOMIC_ACQ_REL);
+  for (;;) {
+    yield();
+  }
+}
+
+static void step8_monitor(void *arg) {
+  (void)arg;
+  while (__atomic_load_n(&step8_done, __ATOMIC_ACQUIRE) < STEP8_NTHREADS) {
+    yield();
+  }
+  int got = __atomic_load_n(&step8_shared, __ATOMIC_ACQUIRE);
+  panic_on(got != STEP8_EXPECTED, "step8: lost updates in shared counter");
+  panic_on(step8_lock.count != 1, "step8: semaphore count not restored to 1");
+  printf("[step8] PASS: %d threads x %d increments = %d (zero lost updates)\n",
+         STEP8_NTHREADS, STEP8_ITERS, got);
+  for (;;) {
+    yield();
+  }
+}
+
+static void step8_init(void) {
+  step8_shared = 0;
+  step8_done = 0;
+  kmt->sem_init(&step8_lock, "step8 mutex", 1);
+  for (int i = 0; i < STEP8_NTHREADS; i++) {
+    panic_on(kmt->create(&step8_tasks[i], "step8", step8_worker, NULL) != 0,
+             "step8_init: create worker failed");
+  }
+  panic_on(kmt->create(&step8_monitor_task, "step8-mon", step8_monitor,
+                       NULL) != 0,
+           "step8_init: create monitor failed");
 }
 
 #endif
@@ -384,6 +443,8 @@ void selftest_init(void) {
   step6_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
   step7_init();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 8)
+  step8_init();
 #endif
 }
 
@@ -396,5 +457,7 @@ void selftest_run(void) {
   step6_run();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
   // 步骤 7 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 8)
+  // 步骤 8 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
 #endif
 }
