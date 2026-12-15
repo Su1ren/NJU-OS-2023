@@ -1,9 +1,10 @@
 // 本地调试/自测：按 SELFTEST_STEP 选择要验收的步骤
 #include <os.h>
 #include <selftest.h>
+#include <devices.h>
 
 #if defined(DEBUG_LOCAL) && !defined(SELFTEST_STEP)
-#define SELFTEST_STEP 9
+#define SELFTEST_STEP 10
 #endif
 
 #if defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
@@ -670,8 +671,7 @@ static void step9_init(void) {
              "step9 init: create stress failed");
     panic_on(!task_check(&stress_task), "step9 init: invalid stress task");
     kmt->teardown(&stress_task);
-    panic_on(stress_task.stack_base != NULL ||
-                 stress_task.magic == TASK_MAGIC,
+    panic_on(stress_task.stack_base != NULL || stress_task.magic == TASK_MAGIC,
              "step9 init: teardown did not release task");
   }
 
@@ -705,8 +705,8 @@ static void step9_init(void) {
                        NULL) != 0,
            "step9 init: create pingpong b failed");
   for (int i = 0; i < 2; i++) {
-    panic_on(kmt->create(&step9_l2_if_tasks[i], "step9-if",
-                         step9_interference, (void *)(uintptr_t)i) != 0,
+    panic_on(kmt->create(&step9_l2_if_tasks[i], "step9-if", step9_interference,
+                         (void *)(uintptr_t)i) != 0,
              "step9 init: create interference failed");
   }
   for (int i = 0; i < STEP9_NPRODUCERS; i++) {
@@ -724,6 +724,78 @@ static void step9_init(void) {
            "step9 init: create monitor failed");
 }
 
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 10)
+
+// ---------------------------------------------------------------------------
+// 步骤 10：dev 驱动集成验收
+// 打开 dev->init()，检查 input/fb/tty1/tty2/sda 五个设备以及 input-task、
+// tty-task 双后台守护线程在时钟心跳驱动下稳定运行。
+// ---------------------------------------------------------------------------
+
+static task_t step10_monitor_task;
+
+static void step10_monitor(void *arg) {
+  (void)arg;
+  device_t *in_dev = dev->lookup("input");
+  device_t *fb_dev = dev->lookup("fb");
+  device_t *tty1_dev = dev->lookup("tty1");
+  device_t *tty2_dev = dev->lookup("tty2");
+  device_t *sd_dev = dev->lookup("sda");
+  panic_on(!in_dev || !fb_dev || !tty1_dev || !tty2_dev || !sd_dev,
+           "step10: device lookup returned NULL");
+
+  input_t *in = in_dev->ptr;
+  fb_t *fb = fb_dev->ptr;
+  tty_t *tty1 = tty1_dev->ptr;
+  tty_t *tty2 = tty2_dev->ptr;
+  sd_t *sd = sd_dev->ptr;
+  panic_on(!in || !fb || !tty1 || !tty2 || !sd,
+           "step10: device private ptr NULL");
+  panic_on(fb->info->width == 0 || fb->info->height == 0,
+           "step10: invalid framebuffer geometry");
+  panic_on(tty1->size == 0 || tty2->size == 0,
+           "step10: tty buffers not initialized");
+  panic_on(sd->blkcnt == 0 || sd->blksz == 0, "step10: sda not probed");
+
+  // 验证 sda 驱动可实际读块。
+  unsigned char blk[64];
+  int nread = sd_dev->ops->read(sd_dev, 0, blk, sizeof(blk));
+  panic_on(nread != (int)sizeof(blk), "step10: sda block read failed");
+
+  kmt->spin_lock(&in->lock);
+  int f0 = in->front, r0 = in->rear;
+  kmt->spin_unlock(&in->lock);
+
+  uint64_t start = io_read(AM_TIMER_UPTIME).us;
+  while (io_read(AM_TIMER_UPTIME).us < start + 2500000ULL) {
+    yield();
+  }
+
+  kmt->spin_lock(&in->lock);
+  int f1 = in->front, r1 = in->rear;
+  kmt->spin_unlock(&in->lock);
+  panic_on(f1 == f0, "step10: tty daemon did not consume input events");
+  panic_on(r1 == r0, "step10: input daemon did not push heartbeat events");
+
+  printf("[step10] PASS: 5 devices ready, sda=%u x %u B, "
+         "input/tty heartbeat front %d->%d rear %d->%d\n",
+         (unsigned)sd->blkcnt, (unsigned)sd->blksz, f0, f1, r0, r1);
+  for (;;) {
+    yield();
+  }
+}
+
+static void step10_init(void) {
+  dev->init();
+  static const char *names[] = {"input", "fb", "tty1", "tty2", "sda"};
+  for (unsigned i = 0; i < LENGTH(names); i++) {
+    panic_on(!dev->lookup(names[i]), "step10: missing device");
+  }
+  panic_on(kmt->create(&step10_monitor_task, "step10-mon", step10_monitor,
+                       NULL) != 0,
+           "step10: create monitor failed");
+}
+
 #endif
 
 void selftest_init(void) {
@@ -739,6 +811,8 @@ void selftest_init(void) {
   step8_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 9)
   step9_init();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 10)
+  step10_init();
 #endif
 }
 
@@ -755,5 +829,7 @@ void selftest_run(void) {
   // 步骤 8 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 9)
   // 步骤 9 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 10)
+  // 步骤 10 的监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
 #endif
 }

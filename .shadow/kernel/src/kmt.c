@@ -440,10 +440,14 @@ static void kmt_sem_init(sem_t *sem, const char *name, int value) {
 }
 
 static void kmt_sem_wait(sem_t *sem) {
-  // 不能在关闭中断或中断上下文中等待信号量，否则会死锁。
-  panic_on(!ienabled(), "sem_wait: interrupts disabled");
+  // 只有走到阻塞路径时才要求中断开启；如果资源已经可用，关中断的
+  // 初始化上下文（如 dev->init 中 tty_init -> welcome -> tty_write）
+  // 也可以安全走快路径。
+  bool can_sleep = ienabled();
   kmt->spin_lock(&sem->lock);
   while (sem->count <= 0) {
+    panic_on(!can_sleep,
+             "sem_wait: cannot block with interrupts disabled / in irq");
     // 登记到信号量等待队列，切换到其他线程。
     kmt->spin_lock(&sched_lock);
     task_t *cur = percpu[cpu_current()].current;

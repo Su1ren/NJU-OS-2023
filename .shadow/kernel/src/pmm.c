@@ -354,8 +354,10 @@ static void kfree(void *ptr) {
 // 2 的幂次方块
 static void pmm_init(void) {
   uintptr_t start = (uintptr_t)heap.start, end = (uintptr_t)heap.end;
+#ifdef DEBUG_LOCAL
   printf("Got %d MiB heap: [%p, %p)\n", (int)((end - start) >> 20), heap.start,
          heap.end);
+#endif
   memset(shards, 0, sizeof(shards));
   memset(free_blocks, 0, sizeof(free_blocks));
 
