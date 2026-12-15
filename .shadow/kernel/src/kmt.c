@@ -107,11 +107,15 @@ static void pop_off(void) {
   percpu_t *cpu = &percpu[c];
   panic_on(cpu->noff <= 0, "pop_off: no matching push_off");
   cpu->noff--;
-  if (cpu->noff == 0 && cpu->intena) {
-    iset(true);
-  }
   if (cpu->noff == 0) {
-    panic_on(ienabled() != cpu->intena, "pop_off: interrupt state mismatch");
+    // 必须在重新开中断之前读取并检查状态：一旦 iset(true) 执行，
+    // 随后的中断可能在 push_off 中重写 cpu->intena，不能再依赖它。
+    bool restore = cpu->intena;
+    if (restore) {
+      iset(true);
+    } else {
+      panic_on(ienabled(), "pop_off: interrupt state mismatch");
+    }
   } else {
     panic_on(ienabled(), "pop_off: interrupts enabled in nested push_off");
   }
