@@ -324,7 +324,7 @@ static void step7_worker(void *arg) {
   for (;;) {
     __atomic_fetch_or(&step7_seen[tid], 1u << cpu_current(),
                       __ATOMIC_RELAXED);
-    if (0) {
+    if (tid & 1) {
       yield();
     } else {
       // 纯计算线程：不主动 yield，仅靠时钟中断抢占并发生迁移。
