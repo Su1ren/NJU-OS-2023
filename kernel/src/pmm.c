@@ -387,9 +387,13 @@ static void pmm_init(void) {
 // not reentrant-safe against interrupts on the same CPU. Keep kalloc/kfree
 // lock-only, and close interrupts around the public entry points.
 static void *kalloc_safe(size_t size) {
+  // 检查中断是否可用
   bool i = ienabled();
+  // 关闭中断，防止在分配过程中被中断打断，导致分配器状态不一致
   iset(false);
   void *ret = kalloc(size);
+  // 若中断之前是开启的，则重新开启中断，不能一直保持中断关闭状态，否则会影响系统的正常运行
+  // 否则保持中断关闭状态，防止在分配过程中被中断打断，导致分配器状态不一致
   if (i)
     iset(true);
   return ret;
