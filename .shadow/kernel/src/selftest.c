@@ -468,6 +468,7 @@ static task_t step9_cons_tasks[STEP9_NCONSUMERS];
 static task_t step9_monitor_task;
 
 static unsigned int step9_l1_seen[STEP9_L1_NTASKS];
+static unsigned int step9_l1_progress[STEP9_L1_NTASKS];
 static int step9_l1_stop;
 static int step9_l1_parked;
 static int step9_l2_run;
@@ -489,6 +490,7 @@ static void step9_l1_worker(void *arg) {
   while (!__atomic_load_n(&step9_l1_stop, __ATOMIC_ACQUIRE)) {
     __atomic_fetch_or(&step9_l1_seen[tid], 1u << cpu_current(),
                       __ATOMIC_RELAXED);
+    __atomic_add_fetch(&step9_l1_progress[tid], 1, __ATOMIC_RELAXED);
     if (tid & 1) {
       yield();
     } else {
@@ -592,15 +594,24 @@ static void step9_monitor(void *arg) {
 
   // ---- Level 1: 跨核迁移 / 抢占公平性 ----
   uint64_t t0 = io_read(AM_TIMER_UPTIME).us;
+  while (io_read(AM_TIMER_UPTIME).us < t0 + STEP9_L1_US / 2) {
+    yield();
+  }
+  unsigned int mid[STEP9_L1_NTASKS];
+  for (int i = 0; i < STEP9_L1_NTASKS; i++) {
+    mid[i] = __atomic_load_n(&step9_l1_progress[i], __ATOMIC_ACQUIRE);
+  }
   while (io_read(AM_TIMER_UPTIME).us < t0 + STEP9_L1_US) {
     yield();
   }
   bool ok = true;
   for (int i = 0; i < STEP9_L1_NTASKS; i++) {
     unsigned int seen = __atomic_load_n(&step9_l1_seen[i], __ATOMIC_ACQUIRE);
-    if (seen != full) {
+    unsigned int now = __atomic_load_n(&step9_l1_progress[i], __ATOMIC_ACQUIRE);
+    if (seen != full || now <= mid[i]) {
       ok = false;
-      klog("step9 l1: task %d mask 0x%x want 0x%x", i, seen, full);
+      klog("step9 l1: task %d mask 0x%x want 0x%x progress %u->%u", i, seen,
+           full, mid[i], now);
     }
   }
   panic_on(!ok, "step9 level1: migration/starvation check failed");
@@ -682,6 +693,7 @@ static void step9_init(void) {
 
   for (int i = 0; i < STEP9_L1_NTASKS; i++) {
     step9_l1_seen[i] = 0;
+    step9_l1_progress[i] = 0;
     panic_on(kmt->create(&step9_l1_tasks[i], "step9-l1", step9_l1_worker,
                          (void *)(uintptr_t)i) != 0,
              "step9 init: create l1 failed");
