@@ -4,7 +4,7 @@
 percpu_t percpu[MAX_CPU];
 static spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
 static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
-static Context *kmt_schedule(void);
+static Context *kmt_schedule(Event ev, Context *ctx);
 
 // 三个纯谓词检查器：调用方负责 panic_on(!...)。
 // task_check 只在“一次状态迁移已经完成、且处于锁内”时调用。
@@ -347,7 +347,9 @@ static task_t *pick_next_available_runnable(int cpu) {
 }
 
 // 调度器回调：注册在 (IRQ_SEQ_MAX, EVENT_NULL)，每次 trap 末尾执行。
-static Context *kmt_schedule(void) {
+static Context *kmt_schedule(Event ev, Context *ctx) {
+  (void)ev;
+  (void)ctx;
   kmt->spin_lock(&sched_lock);
   int cpu = cpu_current();
   percpu_t *c = &percpu[cpu];
