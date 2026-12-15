@@ -26,6 +26,8 @@
 #define TASK_POISON 0xdeadbeefU
 #define EFLAGS_IF (1u << 9)
 #define KERNEL_CS 0x08
+#define IRQ_SEQ_MIN (-2147483647 - 1)
+#define IRQ_SEQ_MAX 2147483647
 
 enum task_state {
   TASK_UNUSED = 0,

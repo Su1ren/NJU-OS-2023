@@ -3,7 +3,7 @@
 #include <selftest.h>
 
 #if defined(DEBUG_LOCAL) && !defined(SELFTEST_STEP)
-#define SELFTEST_STEP 5
+#define SELFTEST_STEP 6
 #endif
 
 #if defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
@@ -96,9 +96,7 @@ static void step4_run(void) {
     ;
 }
 
-static Context *step4_dummy_return_self(Event ev, Context *ctx) {
-  return ctx;
-}
+static Context *step4_dummy_return_self(Event ev, Context *ctx) { return ctx; }
 
 static void step4_init(void) {
   kmt->spin_init(&step4_a, "step4_a");
@@ -193,9 +191,12 @@ static void step5_init(void) {
   os->on_irq(0, EVENT_IRQ_TIMER, step5_timer_counter);
   os->on_irq(0, EVENT_IRQ_TIMER, step5_seq0_probe);
 
-  panic_on(irq_count != 3, "step5_init: irq_count mismatch");
-  panic_on(irqs[0].seq != 0 || irqs[1].seq != 0 ||
-               irqs[2].seq != STEP5_INT_MAX,
+  // 步骤 6 起 kmt->init() 会在最前面挂上上下文保存回调，因此检查 step5
+  // 自己的三项仍按 seq 升序排在最后。
+  panic_on(irq_count < 3, "step5_init: irq_count mismatch");
+  int base = irq_count - 3;
+  panic_on(irqs[base].seq != 0 || irqs[base + 1].seq != 0 ||
+               irqs[base + 2].seq != STEP5_INT_MAX,
            "step5_init: irq table is not sorted by seq");
 }
 
@@ -221,6 +222,105 @@ static void step5_run(void) {
   }
 }
 
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
+
+// ---------------------------------------------------------------------------
+// 步骤 6：kmt->init/create/teardown + kmt_context_save 冒烟验收
+//
+// 验收要求（smp=1）：创建一个只打印 'A' 并调用 yield() 的线程，配合最简
+// 轮转切换，验证能从 os->run（idle）切入 A，再切回 os->run 交替运行。
+// 这里用只在 EVENT_YIELD 时轮换的最简二线程切换器代替步骤 7 的调度器。
+// ---------------------------------------------------------------------------
+
+static task_t step6_task;
+static char step6_expect = '0';
+static int step6_count;
+static bool step6_done;
+
+static void step6_emit(char ch) {
+  iset(false);
+  if (!step6_done) {
+    panic_on(ch != step6_expect, "step6: os_run/A output not alternating");
+    step6_expect = (ch == '0') ? 'A' : '0';
+    step6_count++;
+    putch(ch);
+    if (step6_count % 16 == 0) {
+      putch('\n');
+    }
+    if (step6_count >= 32) {
+      step6_done = true;
+      putstr("[step6] PASS: os_run <-> A alternating\n");
+    }
+  }
+  iset(true);
+}
+
+static void step6_task_entry(void *arg) {
+  (void)arg;
+  for (;;) {
+    step6_emit('A');
+    yield();
+  }
+}
+
+// 最简轮转切换器：只在 EVENT_YIELD 时于本核 idle（os->run 现场）和 A 之间交替。
+// 时钟中断等其它事件原样返回当前现场，保证交替序列的确定性。
+static Context *step6_schedule(Event ev, Context *ctx) {
+  int c = cpu_current();
+  panic_on(c < 0 || c >= MAX_CPU, "step6_schedule: invalid CPU");
+  percpu_t *cpu = &percpu[c];
+  panic_on(!cpu->current, "step6_schedule: context_save did not run");
+
+  if (c != 0 || ev.event != EVENT_YIELD) {
+    return cpu->current->context;
+  }
+
+  task_t *next = (cpu->current == cpu->idle) ? &step6_task : cpu->idle;
+  panic_on(!next->context, "step6_schedule: next task has NULL context");
+  panic_on(!sane_context(next, next->context),
+           "step6_schedule: invalid next context");
+  cpu->current = next;
+  return next->context;
+}
+
+static void step6_init(void) {
+  panic_on(kmt->create(&step6_task, "A", step6_task_entry, NULL) != 0,
+           "step6_init: create A failed");
+  panic_on(!task_check(&step6_task), "step6_init: invalid task A");
+  panic_on(!check_stack_canary(&step6_task), "step6_init: stack canary broken");
+  panic_on(step6_task.state != TASK_RUNNABLE || !step6_task.on_runq,
+           "step6_init: task A not enqueued as runnable");
+
+  // 验证从未被调度过的线程可以被直接 teardown（摘除就绪队列 + 回收内核栈）。
+  static task_t unused[8];
+  for (int i = 0; i < LENGTH(unused); i++) {
+    panic_on(kmt->create(&unused[i], "unused", step6_task_entry, NULL) != 0,
+             "step6_init: create unused failed");
+    panic_on(!task_check(&unused[i]), "step6_init: invalid unused task");
+    kmt->teardown(&unused[i]);
+    panic_on(unused[i].magic == TASK_MAGIC,
+             "step6_init: teardown did not poison task");
+    panic_on(unused[i].stack_base != NULL,
+             "step6_init: teardown did not release stack");
+  }
+
+  os->on_irq(IRQ_SEQ_MAX, EVENT_NULL, step6_schedule);
+}
+
+static void step6_run(void) {
+  if (cpu_current() != 0) {
+    iset(true);
+    for (;;) {
+      yield();
+    }
+  }
+  step6_emit('0');
+  for (;;) {
+    yield();
+    step6_emit('0');
+  }
+}
+
 #endif
 
 void selftest_init(void) {
@@ -228,6 +328,8 @@ void selftest_init(void) {
   step4_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
   step5_init();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
+  step6_init();
 #endif
 }
 
@@ -236,5 +338,7 @@ void selftest_run(void) {
   step4_run();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
   step5_run();
+#elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
+  step6_run();
 #endif
 }

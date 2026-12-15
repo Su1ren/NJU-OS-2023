@@ -2,6 +2,8 @@
 #include <os.h>
 
 percpu_t percpu[MAX_CPU];
+static spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
+static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
 // 三个纯谓词检查器：调用方负责 panic_on(!...)。
 // task_check 只在“一次状态迁移已经完成、且处于锁内”时调用。
 // 检查线程控制块的基本一致性。
@@ -144,7 +146,177 @@ static void kmt_spin_unlock(spinlock_t *lk) {
   pop_off();
 }
 
+// 以下队列操作必须在持有 sched_lock 时调用。
+static void runq_enqueue_locked(task_t *task) {
+  panic_on(task->on_runq, "runq_enqueue: task already on runq");
+  task->runq_next = NULL;
+  task->on_runq = true;
+  if (runq_tail) {
+    runq_tail->runq_next = task;
+    runq_tail = task;
+  } else {
+    runq_head = runq_tail = task;
+  }
+}
+
+static void runq_remove_locked(task_t *task) {
+  panic_on(!task->on_runq, "runq_remove: task not on runq");
+  task_t *prev = NULL;
+  for (task_t *p = runq_head; p; prev = p, p = p->runq_next) {
+    if (p == task) {
+      if (prev)
+        prev->runq_next = p->runq_next;
+      else
+        runq_head = p->runq_next;
+      if (runq_tail == p)
+        runq_tail = prev;
+      p->runq_next = NULL;
+      p->on_runq = false;
+      return;
+    }
+  }
+  panic("runq_remove: task not found in runq");
+}
+
+// 将每个 CPU 的开机执行流 os->run 交给专属 idle 线程
+// 用 kmt->create 创造栈，kmt_context_save 保存现场
+static Context *kmt_context_save(Event ev, Context *ctx) {
+  percpu_t *c = &percpu[cpu_current()];
+  if (!c->current) {
+    // 将本核的开机执行流交给专属 idle 线程
+    panic_on(!c->idle, "kmt_context_save: idle task not initialized");
+    c->current = c->idle;
+  }
+  c->current->context = ctx;
+  panic_on(!sane_context(c->current, ctx),
+           "kmt_context_save: invalid context");
+  // 校验 c->current 的栈底 canary 是否完好
+  panic_on(!check_stack_canary(c->current), "kmt_context_save: stack overflow");
+  return NULL;
+}
+
+static void kmt_init(void) {
+  panic_on(cpu_current() != 0, "kmt_init: non-bootstrap CPU");
+  panic_on(ienabled(), "kmt_init: interrupts enabled");
+
+  int ncpu = cpu_count();
+  panic_on(ncpu < 1 || ncpu > MAX_CPU, "kmt_init: invalid cpu count");
+
+  kmt_spin_init(&sched_lock, "sched");
+  runq_head = runq_tail = NULL;
+
+  // 预先给每个 CPU 创造一个专属 idle 线程
+  for (int i = 0; i < ncpu; i++) {
+    percpu_t *c = &percpu[i];
+    c->noff = 0;
+    c->intena = false;
+    c->current = NULL;
+    c->idle = NULL;
+    c->prev = NULL;
+
+    task_t *idle = (task_t *)pmm->alloc(sizeof(task_t));
+    panic_on(!idle, "kmt_init: failed to allocate idle task");
+    memset(idle, 0, sizeof(*idle));
+    idle->name = "idle";
+    idle->context = NULL;
+    idle->state = TASK_RUNNING;
+    idle->on_cpu = true;
+    idle->on_runq = false;
+    idle->in_waitq = false;
+    idle->is_idle = true;
+    idle->stack_base = NULL;
+    idle->kstack = RANGE(NULL, NULL);
+    idle->runq_next = NULL;
+    idle->wait_next = NULL;
+    idle->magic = TASK_MAGIC;
+    panic_on(!task_check(idle), "kmt_init: invalid idle task");
+    c->idle = idle;
+  }
+
+  // 上下文保存必须排在最前（步骤 7 的调度回调将排在 INT_MAX）。
+  os->on_irq(IRQ_SEQ_MIN, EVENT_NULL, kmt_context_save);
+}
+
+static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
+                      void *arg) {
+  panic_on(!task, "kmt_create: NULL task");
+  panic_on(!name, "kmt_create: NULL name");
+  panic_on(!entry, "kmt_create: NULL entry");
+
+  memset(task, 0, sizeof(*task));
+  task->name = name;
+  task->state = TASK_RUNNABLE;
+  task->on_cpu = false;
+  task->on_runq = false;
+  task->in_waitq = false;
+  task->is_idle = false;
+  task->magic = TASK_MAGIC;
+  task->stack_base = pmm->alloc(KSTACK_SIZE);
+  panic_on(!task->stack_base, "kmt_create: failed to allocate stack");
+  task->kstack.start = (char *)task->stack_base;
+  task->kstack.end = (char *)task->stack_base + KSTACK_SIZE;
+  // 在栈底（低地址端）预留两个 canary，防止栈溢出
+  uint64_t *canary = (uint64_t *)task->kstack.start;
+  canary[0] = STACK_CANARY;
+  canary[1] = STACK_CANARY;
+  Area kstack = RANGE(task->stack_base, (char *)task->stack_base + KSTACK_SIZE);
+  task->context = kcontext(kstack, entry, arg);
+  panic_on(!sane_context(task, task->context),
+           "kmt_create: invalid initial context");
+  panic_on(!check_stack_canary(task), "kmt_create: canary corrupted");
+
+  // 所有字段与初始现场构造完毕后再入全局就绪队列，避免别的核看到半成品。
+  kmt->spin_lock(&sched_lock);
+  task->state = TASK_RUNNABLE;
+  runq_enqueue_locked(task);
+  panic_on(!task_check(task), "kmt_create: invalid task after enqueue");
+  kmt->spin_unlock(&sched_lock);
+  return 0;
+}
+
+static void kmt_teardown(task_t *task) {
+  panic_on(!task, "kmt_teardown: NULL task");
+  panic_on(task->magic != TASK_MAGIC,
+           "kmt_teardown: invalid or already freed task");
+
+  // 检查与摘链都在 sched_lock 内，防止调度器并发选中该线程。
+  kmt->spin_lock(&sched_lock);
+  int c = cpu_current();
+  panic_on(c < 0 || c >= MAX_CPU, "kmt_teardown: invalid cpu");
+  panic_on(task->is_idle, "kmt_teardown: cannot teardown idle task");
+  panic_on(task == percpu[c].current,
+           "kmt_teardown: cannot teardown current task");
+  panic_on(task->on_cpu, "kmt_teardown: cannot teardown running task");
+  panic_on(task->state == TASK_BLOCKED || task->in_waitq,
+           "kmt_teardown: cannot teardown blocked task");
+  panic_on(!task_check(task), "kmt_teardown: invalid task before teardown");
+
+  // 从未被调度过的线程仍在就绪队列中，需要先摘链。
+  if (task->on_runq) {
+    runq_remove_locked(task);
+  }
+  task->state = TASK_DEAD;
+  task->context = NULL;
+  task->wait_next = NULL;
+  panic_on(!task_check(task), "kmt_teardown: invalid task after dequeue");
+
+  void *stack = task->stack_base;
+  task->stack_base = NULL;
+  task->kstack.start = NULL;
+  task->kstack.end = NULL;
+  task->magic = TASK_POISON;
+  kmt->spin_unlock(&sched_lock);
+
+  // 此时该线程已从所有队列移除且绝不可能再被调度，安全归还内核栈。
+  if (stack) {
+    pmm->free(stack);
+  }
+}
+
 MODULE_DEF(kmt) = {
+    .init = kmt_init,
+    .create = kmt_create,
+    .teardown = kmt_teardown,
     .spin_init = kmt_spin_init,
     .spin_lock = kmt_spin_lock,
     .spin_unlock = kmt_spin_unlock,

@@ -10,6 +10,7 @@ static void os_init() {
   panic_on(cpu_current() != 0, "os_init on non-bootstrap CPU");
   panic_on(ienabled(), "os_init with interrupts enabled");
   pmm->init();
+  kmt->init();
   selftest_init();
 }
 
