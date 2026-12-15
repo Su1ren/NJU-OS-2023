@@ -4,7 +4,7 @@
 percpu_t percpu[MAX_CPU];
 static spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
 static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
-static Context *kmt_schedule(void);
+static Context *kmt_schedule(Event ev, Context *ctx);
 
 // 三个纯谓词检查器：调用方负责 panic_on(!...)。
 // task_check 只在“一次状态迁移已经完成、且处于锁内”时调用。
@@ -107,11 +107,15 @@ static void pop_off(void) {
   percpu_t *cpu = &percpu[c];
   panic_on(cpu->noff <= 0, "pop_off: no matching push_off");
   cpu->noff--;
-  if (cpu->noff == 0 && cpu->intena) {
-    iset(true);
-  }
   if (cpu->noff == 0) {
-    panic_on(ienabled() != cpu->intena, "pop_off: interrupt state mismatch");
+    // 必须在重新开中断之前读取并检查状态：一旦 iset(true) 执行，
+    // 随后的中断可能在 push_off 中重写 cpu->intena，不能再依赖它。
+    bool restore = cpu->intena;
+    if (restore) {
+      iset(true);
+    } else {
+      panic_on(ienabled(), "pop_off: interrupt state mismatch");
+    }
   } else {
     panic_on(ienabled(), "pop_off: interrupts enabled in nested push_off");
   }
@@ -155,6 +159,7 @@ static void kmt_spin_unlock(spinlock_t *lk) {
 // 以下队列操作必须在持有 sched_lock 时调用。
 static void runq_enqueue_locked(task_t *task) {
   panic_on(task->on_runq, "runq_enqueue: task already on runq");
+  panic_on(holding(&sched_lock) == false, "runq_enqueue: sched_lock not held");
   task->runq_next = NULL;
   task->on_runq = true;
   if (runq_tail) {
@@ -346,7 +351,9 @@ static task_t *pick_next_available_runnable(int cpu) {
 }
 
 // 调度器回调：注册在 (IRQ_SEQ_MAX, EVENT_NULL)，每次 trap 末尾执行。
-static Context *kmt_schedule(void) {
+static Context *kmt_schedule(Event ev, Context *ctx) {
+  (void)ev;
+  (void)ctx;
   kmt->spin_lock(&sched_lock);
   int cpu = cpu_current();
   percpu_t *c = &percpu[cpu];
@@ -394,6 +401,88 @@ static Context *kmt_schedule(void) {
   return next->context;
 }
 
+static task_t *sem_queue_pop(sem_t *sem) {
+  task_t *task = sem->head;
+  if (task) {
+    sem->head = task->wait_next;
+    if (!sem->head)
+      sem->tail = NULL;
+    task->wait_next = NULL;
+    task->in_waitq = false;
+  }
+  return task;
+}
+
+static void sem_queue_push(sem_t *sem, task_t *task) {
+  task->wait_next = NULL;
+  task->in_waitq = true;
+  if (sem->tail) {
+    sem->tail->wait_next = task;
+    sem->tail = task;
+  } else {
+    sem->head = sem->tail = task;
+  }
+}
+
+static void enqueue_runnable(task_t *task) {
+  panic_on(task->state != TASK_RUNNABLE, "enqueue_runnable: task not runnable");
+  panic_on(task->on_runq, "enqueue_runnable: task already on runq");
+  runq_enqueue_locked(task);
+}
+
+static void kmt_sem_init(sem_t *sem, const char *name, int value) {
+  panic_on(!sem, "sem_init: NULL sem");
+  panic_on(!name, "sem_init: NULL name");
+  memset(sem, 0, sizeof(*sem));
+  sem->name = name;
+  sem->count = value;
+  kmt->spin_init(&sem->lock, name);
+}
+
+static void kmt_sem_wait(sem_t *sem) {
+  // 只有走到阻塞路径时才要求中断开启；如果资源已经可用，关中断的
+  // 初始化上下文（如 dev->init 中 tty_init -> welcome -> tty_write）
+  // 也可以安全走快路径。
+  bool can_sleep = ienabled();
+  kmt->spin_lock(&sem->lock);
+  while (sem->count <= 0) {
+    panic_on(!can_sleep,
+             "sem_wait: cannot block with interrupts disabled / in irq");
+    // 登记到信号量等待队列，切换到其他线程。
+    kmt->spin_lock(&sched_lock);
+    task_t *cur = percpu[cpu_current()].current;
+    panic_on(cur == percpu[cpu_current()].idle,
+             "sem_wait: idle task cannot wait");
+    cur->state = TASK_BLOCKED;
+    sem_queue_push(sem, cur);
+    kmt->spin_unlock(&sched_lock);
+    kmt->spin_unlock(&sem->lock);
+    yield(); // 让出 CPU，等待其他线程 signal
+
+    // 回到这里说明当前线程被唤醒，重新尝试获取信号量。
+    kmt->spin_lock(&sem->lock);
+  }
+  // 成功获取信号量，减少计数并返回。
+  sem->count--;
+  kmt->spin_unlock(&sem->lock);
+}
+
+static void kmt_sem_signal(sem_t *sem) {
+  kmt->spin_lock(&sem->lock);
+  sem->count++;
+  // 唤醒等待队列中的第一个线程（FIFO）
+  if (sem->head) {
+    kmt->spin_lock(&sched_lock);
+    task_t *woken = sem_queue_pop(sem);
+    if (woken) {
+      woken->state = TASK_RUNNABLE;
+      enqueue_runnable(woken); // 放回全局就绪队列
+    }
+    kmt->spin_unlock(&sched_lock);
+  }
+  kmt->spin_unlock(&sem->lock);
+}
+
 MODULE_DEF(kmt) = {
     .init = kmt_init,
     .create = kmt_create,
@@ -401,4 +490,7 @@ MODULE_DEF(kmt) = {
     .spin_init = kmt_spin_init,
     .spin_lock = kmt_spin_lock,
     .spin_unlock = kmt_spin_unlock,
+    .sem_init = kmt_sem_init,
+    .sem_wait = kmt_sem_wait,
+    .sem_signal = kmt_sem_signal,
 };

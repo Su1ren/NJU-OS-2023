@@ -1,0 +1,7 @@
+---
+# 本项目存在必须先于设备头文件包含的依赖（如 os.h 必须先于 devices.h），
+# 禁止 clang-format / clangd 在格式化时自动重排 #include 顺序。
+Language: Cpp
+BasedOnStyle: LLVM
+SortIncludes: Never
+IncludeBlocks: Preserve

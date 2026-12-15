@@ -13,12 +13,13 @@ include $(AM_HOME)/Makefile
 QEMU_FLAGS := $(subst cores=$(smp),cores=1,$(subst sockets=1,sockets=$(smp),$(QEMU_FLAGS)))
 include ../oslabs.mk
 
-# 本地调试/自测开关：make -C kernel DEBUG_LOCAL=1 [SELFTEST_STEP=4|5] ...
+# 本地调试/自测开关：make -C kernel DEBUG_LOCAL=1 [SELFTEST_STEP=4..9] [STEP9_DEPTH=1..5] ...
 # 默认不定义，保证 OJ/最终镜像不编入自测代码与调试日志。
 # 切换 DEBUG_LOCAL 或 SELFTEST_STEP 后请先 make -C kernel clean，避免旧 .o 复用。
-SELFTEST_STEP ?= 7
+SELFTEST_STEP ?= 10
+STEP9_DEPTH ?= 4
 ifeq ($(DEBUG_LOCAL),1)
-CFLAGS += -DDEBUG_LOCAL -DSELFTEST_STEP=$(SELFTEST_STEP)
+CFLAGS += -DDEBUG_LOCAL -DSELFTEST_STEP=$(SELFTEST_STEP) -DSTEP9_DEPTH=$(STEP9_DEPTH)
 endif
 
 image: git

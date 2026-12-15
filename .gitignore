@@ -2,7 +2,8 @@
 !*/
 !.gitignore
 !Makefile
-!*.c
+!!*.c
 !*.h
+!.clang-format
 # L2 reuses the AM tree restored from the L1/L0 branches; upstream does not track it.
 /abstract-machine/
