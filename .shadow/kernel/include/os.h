@@ -26,6 +26,11 @@
 #define TASK_POISON 0xdeadbeefU
 #define EFLAGS_IF (1u << 9)
 #define KERNEL_CS 0x08
+#define USER_CS 0x1b
+#define DPL_USER 3
+#define USER_BASE 0x100000000000
+#define USER_END 0x108000000000
+#define PGSIZE (1 << 12)
 #define IRQ_SEQ_MIN (-2147483647 - 1)
 #define IRQ_SEQ_MAX 2147483647
 
@@ -37,28 +42,48 @@ enum task_state {
   TASK_DEAD,
 };
 
-// 线程控制块
-struct task {
+enum proc_state {
+  PROC_EMBRYO = 0,
+  PROC_ALIVE,
+  PROC_DYING,
+  PROC_ZOMBIE_REAP,
+};
+
+typedef struct task {
   const char *name;
   Context *context;
+  Context *uctx;     // 指向系统调用最外层的 trap frame
+  struct proc *proc; // 所属进程（NULL 表示内核线程）
   enum task_state state;
   bool on_cpu;   // 表示当前线程是否正在 CPU 上运行
   bool on_runq;  // 是否在全局就绪队列
   bool in_waitq; // 是否在某个 sem wait 队列中
   bool is_idle;  // per-CPU idle
-  int last_cpu;  // 上次运行的 CPU 编号（-1 表示尚未运行），用于跨核迁移
+  int last_cpu; // 上次运行的 CPU 编号（-1 表示尚未运行），用于跨核迁移
   unsigned int cpu_seen_mask; // 已经运行过的 CPU 位掩码（Hard Test 迁移公平性）
   void *stack_base;
   Area kstack;
   struct task *runq_next;
   struct task *wait_next;
   uint32_t magic;
-};
+} task_t;
 
 bool task_check(task_t *task);
 // t == NULL 时只做 Context 基础合法性检查（步骤 5 尚无线程控制块）。
 bool sane_context(task_t *t, Context *ctx);
 bool check_stack_canary(task_t *t);
+
+void kmt_create_ustack(task_t *task, const char *name);
+void kmt_enqueue_utask(task_t *task);
+
+// 用链表串起虚拟内存区域（VMA），每个进程维护自己的 VMA 链表。
+typedef struct vma {
+  uintptr_t start;  // 页对齐的虚拟内存区域的起始地址
+  uintptr_t end;    // 页对齐的虚拟内存区域的结束地址
+  int prot;         // 访问权限标志
+  int flags;        // mmap 的标志
+  struct vma *next; // 指向下一个虚拟内存区域的指针
+} vma_t;
 
 // 定义 CPU 数据结构
 typedef struct percpu {
@@ -69,24 +94,40 @@ typedef struct percpu {
   task_t *prev; // 上一次 trap 刚从本 CPU 切走，等待下次进 trap 彻底释放栈占用
 } percpu_t;
 
-struct spinlock {
+typedef struct spinlock {
   int locked;       // 锁的状态，0 表示未锁定，1 表示已锁定
   const char *name; // 锁的名称
   int cpu;          // 持有锁的 CPU ID
-};
+} spinlock_t;
 
-struct semaphore {
+typedef struct semaphore {
   const char *name;    // 信号量的名称
   int count;           // 信号量的计数值
   task_t *head, *tail; // 等待队列的头尾指针
   spinlock_t lock;     // 保护信号量的锁
-};
+} sem_t;
 
 typedef struct irq {
   int seq;           // 中断序号
   int event;         // 中断事件类型
   handler_t handler; // 中断处理函数
 } irq_t;
+
+typedef struct proc {
+  int pid;
+  enum proc_state state;
+  task_t *task;          // 关联的调度线程
+  AddrSpace as;          // 进程的地址空间
+  vma_t *vmas;           // 进程的虚拟内存区域链表
+  struct proc *parent;   // 父进程指针
+  int alive_children;    // 活跃子进程计数
+  int child_exit_code;   // 子进程退出码
+  bool has_exited_child; // 是否有子进程已经退出
+  sem_t wait_sem;        // 用于 wait() 的信号量
+  uint64_t wake_ms;      // 用于 wait() 的唤醒时间
+  sem_t sleep_sem;       // 用于 sleep() 的信号量
+  struct proc *next;     // 用于链表连接所有进程
+} proc_t;
 
 extern percpu_t percpu[MAX_CPU];
 // IRQ 回调表（按 seq 升序存放，启动期注册完毕后只读）

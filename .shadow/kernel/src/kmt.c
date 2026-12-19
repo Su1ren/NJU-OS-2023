@@ -1,8 +1,9 @@
 // 内核线程与同步主体
+#include "am.h"
 #include <os.h>
 
 percpu_t percpu[MAX_CPU];
-static spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
+spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
 static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
 static Context *kmt_schedule(Event ev, Context *ctx);
 
@@ -42,34 +43,62 @@ bool task_check(task_t *t) {
   return true;
 }
 // 检查线程的上下文结构体的基本一致性。
+// 支持双特权级别（内核/用户）和多架构（x86_64/i386）。
 bool sane_context(task_t *t, Context *ctx) {
   if (!ctx || (uintptr_t)ctx % _Alignof(Context))
     return false;
-  if (ctx->cs != KERNEL_CS) // 必须是内核代码段
+  bool is_user = ((ctx->cs & DPL_USER) == DPL_USER);
+  if (is_user && ctx->cs != USER_CS)
+    return false;
+  if (!is_user && ctx->cs != KERNEL_CS)
     return false;
 #if __x86_64__
   // 检查上下文的 RIP、RFLAGS、RSP 是否合理
+  if (is_user && !(ctx->cr3 != NULL && (ctx->rflags & EFLAGS_IF)))
+    return false;
   if (!ctx->rip || !(ctx->rflags & EFLAGS_IF) || !ctx->rsp)
     return false;
+  // 对于用户态程序，必须保证 RIP、RSP 在用户空间地址范围内
+  if (is_user) {
+    if (ctx->rip < USER_BASE || ctx->rip >= USER_END)
+      return false;
+    if (ctx->rsp < USER_BASE || ctx->rsp > USER_END)
+      return false;
+  }
 #else
   if (!ctx->eip || !(ctx->eflags & EFLAGS_IF) || !ctx->esp)
     return false;
+  if (is_user) {
+    if (ctx->eip < USER_BASE || ctx->eip >= USER_END)
+      return false;
+    if (ctx->esp < USER_BASE || ctx->esp > USER_END)
+      return false;
+  }
 #endif
   if (!t)
     return true; // 仅做基础检查（线程子系统尚未初始化时）
+#ifdef __x86_64__
+  panic_on(t && is_user && !(ctx->rsp0 == (uintptr_t)t->kstack.end),
+           "invalid user context");
+#else
+  panic_on(t && is_user && !(ctx->esp0 == (uintptr_t)t->kstack.end),
+           "invalid user context");
+#endif
   if (!t->is_idle) {
     uintptr_t c = (uintptr_t)ctx;
     if (c < (uintptr_t)t->kstack.start || c >= (uintptr_t)t->kstack.end)
       return false;
+    if (!is_user) {
 #if __x86_64__
-    if (ctx->rsp < (uintptr_t)t->kstack.start ||
-        ctx->rsp > (uintptr_t)t->kstack.end)
-      return false;
+      if (ctx->rsp < (uintptr_t)t->kstack.start ||
+          ctx->rsp > (uintptr_t)t->kstack.end)
+        return false;
 #else
-    if (ctx->esp < (uintptr_t)t->kstack.start ||
-        ctx->esp > (uintptr_t)t->kstack.end)
-      return false;
+      if (ctx->esp < (uintptr_t)t->kstack.start ||
+          ctx->esp > (uintptr_t)t->kstack.end)
+        return false;
 #endif
+    }
   }
   return true;
 }
@@ -481,6 +510,44 @@ static void kmt_sem_signal(sem_t *sem) {
     kmt->spin_unlock(&sched_lock);
   }
   kmt->spin_unlock(&sem->lock);
+}
+
+void kmt_create_ustack(task_t *task, const char *name) {
+  panic_on(!task, "kmt_alloc_ustack: NULL task");
+  // 分配栈空间
+  task->stack_base = pmm->alloc(KSTACK_SIZE);
+  panic_on(!task->stack_base,
+           "kmt_alloc_ustack: failed to allocate user stack");
+  // task 初始化
+  task->kstack.start = (char *)task->stack_base;
+  task->kstack.end = (char *)task->stack_base + KSTACK_SIZE;
+  task->name = name;
+  task->magic = TASK_MAGIC;
+  task->state = TASK_RUNNABLE;
+  task->on_cpu = false;
+  task->on_runq = false;
+  task->in_waitq = false;
+  task->is_idle = false;
+  task->last_cpu = -1;
+  task->cpu_seen_mask = 0;
+  task->runq_next = NULL;
+  task->wait_next = NULL;
+  task->uctx = NULL;
+  task->proc = NULL;
+  uint64_t *canary = (uint64_t *)task->kstack.start;
+  canary[0] = STACK_CANARY;
+  canary[1] = STACK_CANARY;
+}
+
+void kmt_enqueue_utask(task_t *task) {
+  panic_on(!task, "kmt_enqueue_utask: NULL task");
+  panic_on(!sane_context(task, task->context),
+           "kmt_enqueue_utask: invalid context");
+  panic_on(task->proc == NULL, "kmt_enqueue_utask: task has no proc");
+  kmt->spin_lock(&sched_lock);
+  runq_enqueue_locked(task);
+  panic_on(!task_check(task), "kmt_enqueue_utask: invalid task after enqueue");
+  kmt->spin_unlock(&sched_lock);
 }
 
 MODULE_DEF(kmt) = {
