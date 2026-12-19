@@ -2,6 +2,10 @@ NAME           := kernel
 SRCS           := framework/main.c $(shell find -L ./src/ -name "*.c")
 INC_PATH       := include/ framework/
 
+# GCC 13 reports a false -Warray-bounds in am/src/x86/qemu/ioe.c (MMIO at 0x0).
+# Must be exported so the am/klib sub-makes inherit it too (same as L0).
+export CFLAGS += -Wno-array-bounds
+
 # $(CURDIR) instead of $(PWD) so that `make -C kernel` from the repo root works.
 export AM_HOME := $(CURDIR)/../abstract-machine
 ifeq ($(ARCH),)
