@@ -116,17 +116,21 @@ typedef struct irq {
 typedef struct proc {
   int pid;
   enum proc_state state;
-  task_t *task;          // 关联的调度线程
-  AddrSpace as;          // 进程的地址空间
-  vma_t *vmas;           // 进程的虚拟内存区域链表
-  struct proc *parent;   // 父进程指针
-  int alive_children;    // 活跃子进程计数
-  int child_exit_code;   // 子进程退出码
-  bool has_exited_child; // 是否有子进程已经退出
-  sem_t wait_sem;        // 用于 wait() 的信号量
-  uint64_t wake_ms;      // 用于 wait() 的唤醒时间
-  sem_t sleep_sem;       // 用于 sleep() 的信号量
-  struct proc *next;     // 用于链表连接所有进程
+  task_t *task;              // 关联的调度线程
+  AddrSpace as;              // 进程的地址空间
+  vma_t *vmas;               // 进程的虚拟内存区域链表
+  struct proc *parent;       // 父进程指针
+  struct proc *children;     // 子进程链表头指针
+  struct proc *sibling_next; // 子进程链表的下一个兄弟
+  int alive_children;        // 活跃子进程计数
+  int child_exit_code;       // 子进程退出码
+  bool has_exited_child;     // 是否有子进程已经退出
+  bool is_waiting;           // 是否正在等待子进程退出
+  sem_t wait_sem;            // 用于 wait() 的信号量
+  uint64_t wake_us;          // 用于 sleep() 的唤醒时间
+  sem_t sleep_sem;           // 用于 sleep() 的信号量
+  struct proc *next;         // 用于链表连接所有进程
+  struct proc *sleep_next;   // 用于链表连接睡眠队列中的进程
 } proc_t;
 
 extern percpu_t percpu[MAX_CPU];
