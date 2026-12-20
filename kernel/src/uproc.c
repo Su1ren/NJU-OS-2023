@@ -6,9 +6,41 @@
 
 #define USER_STACK_PAGES 4 // 初始用户栈 16 KiB，ucontext 的 rsp 在用户区顶端
 
-static spinlock_t proc_lock, ref_lock;
+static spinlock_t proc_lock, ref_lock, sleep_lock;
 static uint16_t *page_refcnt;
 extern spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
+static uintptr_t kernel_cr3;  // 内核页表根地址（vme_init 后保存）
+static proc_t *
+    *pid_table; // 进程 PID 映射表，pid_table[pid] = proc_t*，用于快速查找进程
+static int pid_cursor = 1; // 循环分配游标
+
+// x86-64 页表项标志与地址掩码（am.h 不暴露 x86 内部 PTE 宏）
+#define UPAGE_PTE_P 0x001ULL
+#define UPAGE_PTE_W 0x002ULL
+#define UPAGE_PTE_U 0x004ULL
+#define MAX_PID 32767
+#define UPAGE_PTE_ADDR_MASK                                                    \
+  (~0xfffULL) // 低 12 位为标志位，高 52 位为物理页帧号
+
+static inline uintptr_t uproc_get_cr3(void) {
+  uintptr_t val;
+  asm volatile("mov %%cr3, %0" : "=r"(val));
+  return val;
+}
+
+static inline void uproc_set_cr3(uintptr_t cr3) {
+  asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+}
+
+// 修改叶 *pte 后，刷新 TLB 以确保页表修改生效
+static inline void invlpg(uintptr_t va) {
+  asm volatile("invlpg (%0)" ::"r"(va) : "memory");
+}
+
+// 全局睡眠队列，所有线程的 sleep() 都在这里排队
+static proc_t *sleep_list = NULL;
+static proc_t *graveyard_list =
+    NULL; // 垃圾进程队列，所有已经退出的进程都在这里排队
 
 static Context *uproc_syscall_handler(Event ev, Context *ctx);
 
@@ -86,7 +118,202 @@ static void refcount_selfcheck(void) {
   printf("uproc: page_refcnt selfcheck PASS\n");
 }
 
+// 4 级页表遍历：返回 va 对应的叶子 PTE 指针。
+// 注意 as->ptr 低 12 位带有 PTE_P | PTE_U，必须先清除。
+static uint64_t *uproc_pte_lookup(AddrSpace *as, uintptr_t va, bool alloc) {
+  uintptr_t root =
+      (uintptr_t)as->ptr & UPAGE_PTE_ADDR_MASK; // root 是页表根物理页帧地址
+  uint64_t *pt = (uint64_t *)root;
+  // 4 级页表遍历，逐级索引 va 的页表项
+  static const int shifts[3] = {39, 30, 21};
+
+  for (int level = 0; level < 3; level++) {
+    uintptr_t idx = (va >> shifts[level]) & 0x1ffu; // 每级页表索引 9 位
+    uint64_t entry = pt[idx];
+    if (!(entry & UPAGE_PTE_P)) {
+      // 页表项不存在，尝试分配新页表
+      if (!alloc) {
+        return NULL;
+      }
+      void *page = pmm->alloc(PGSIZE);
+      if (!page) {
+        return NULL;
+      }
+      memset(page, 0, PGSIZE);
+      // 将新分配的页表项设置为有效，可写，用户态
+      entry = (uintptr_t)page | UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U;
+      pt[idx] = entry;
+      // 页表中间层级新增映射后，刷新 va 对应的 TLB 项
+      invlpg(va);
+    }
+    // 更新 pt 指针，指向下一层页表
+    pt = (uint64_t *)(entry & UPAGE_PTE_ADDR_MASK);
+  }
+  return &pt[(va >> 12) & 0x1ffu];
+}
+
+// 查找 va 对应的 vma，返回 vma 指针或 NULL
+static vma_t *uproc_find_vma(proc_t *proc, uintptr_t va) {
+  for (vma_t *v = proc->vmas; v != NULL; v = v->next) {
+    if (va >= v->start && va < v->end) {
+      return v;
+    }
+  }
+  return NULL;
+}
+
+// 检查地址在用户空间范围内一定长度是否可写
+static bool uproc_user_range_writable(proc_t *proc, uintptr_t addr,
+                                      size_t len) {
+  uintptr_t ub = (uintptr_t)proc->as.area.start;
+  uintptr_t ue = (uintptr_t)proc->as.area.end;
+  if (addr < ub || addr > ue || len > ue - addr) {
+    return false;
+  }
+  uintptr_t cur = addr;
+  uintptr_t end = addr + len;
+  while (cur < end) {
+    vma_t *v = uproc_find_vma(proc, cur);
+    if (!v || !(v->prot & PROT_WRITE)) {
+      return false;
+    }
+    cur = v->end;
+  }
+  return true;
+}
+
+// 经页表翻译把内核数据写入用户地址（步骤 8 实现 COW 后需在此处理写时分裂）
+static bool uproc_copy_to_user(proc_t *proc, uintptr_t uva, const void *src,
+                               size_t len) {
+  const unsigned char *s = (const unsigned char *)src;
+  while (len > 0) {
+    uintptr_t page_va = uva & ~(uintptr_t)(PGSIZE - 1); // uva 对齐到页边界
+    // 查询页表，获取物理页帧地址
+    uint64_t *pte = uproc_pte_lookup(&proc->as, page_va, false);
+    // pte 是页表项指针，指向物理页帧地址
+    if (!pte || !(*pte & UPAGE_PTE_P)) {
+      return false;
+    }
+    // pa 是物理页帧地址 + uva 的页内偏移量，chunk 是本页剩余可写字节数
+    uintptr_t pa = (*pte & UPAGE_PTE_ADDR_MASK) | (uva & (PGSIZE - 1));
+    size_t chunk = PGSIZE - (uva & (PGSIZE - 1));
+    if (chunk > len) {
+      chunk = len;
+    }
+    memcpy((void *)pa, s, chunk);
+    uva += chunk;
+    s += chunk;
+    len -= chunk;
+  }
+  return true;
+}
+
+static void uproc_tlb_flush(AddrSpace *as, uintptr_t va) {
+  // 只有该地址空间正在当前 CPU 生效时，才需要刷新当前 TLB
+  uintptr_t root = (uintptr_t)as->ptr & UPAGE_PTE_ADDR_MASK;
+  if (uproc_get_cr3() == root) {
+    invlpg(va);
+  }
+}
+
+static void graveyard_reap(void) {
+  // 先在 proc_lock 下把已彻底离开内核栈的死亡线程摘到本地链表
+  proc_t *reap_list = NULL;
+  kmt->spin_lock(&proc_lock);
+  proc_t **pp = &graveyard_list;
+  while (*pp) {
+    proc_t *proc = *pp;
+    task_t *task = proc->task;
+    // on_cpu 仍为 true 说明宿主核还没进入下一次 trap，绝不能释放其内核栈
+    if (task && task->on_cpu) {
+      pp = &proc->next;
+      continue;
+    }
+    *pp = proc->next;
+    proc->next = reap_list;
+    reap_list = proc;
+  }
+  kmt->spin_unlock(&proc_lock);
+
+  // 锁外释放，避免持有 proc_lock 时调用 pmm->free
+  while (reap_list) {
+    proc_t *proc = reap_list;
+    reap_list = proc->next;
+    task_t *task = proc->task;
+    if (task) {
+      if (task->stack_base) {
+        pmm->free(task->stack_base);
+        task->stack_base = NULL;
+      }
+      pmm->free(task);
+    }
+    pmm->free(proc);
+  }
+}
+
 /* ---------------- MODULE(uproc) 接口 ---------------- */
+
+// 定时中断唤醒，遍历睡眠队列，唤醒所有到期的线程
+static Context *uproc_timer_wakeup(Event ev, Context *ctx) {
+  panic_on(ev.event != EVENT_IRQ_TIMER,
+           "uproc_timer_wakeup: not a timer event");
+  uint64_t now_us = io_read(AM_TIMER_UPTIME).us;
+  kmt->spin_lock(&sleep_lock);
+  // 遍历睡眠队列，唤醒所有到期的线程
+  proc_t **prev = &sleep_list;
+  // 本地链表保存唤醒的线程，避免在遍历过程中修改链表结构
+  // 锁释放后统一唤醒，避免 UAF
+  proc_t *wakeup_list = NULL;
+  for (proc_t *proc = sleep_list; proc != NULL;) {
+    if (proc->wake_us <= now_us || proc->state == PROC_DYING) {
+      // 从睡眠队列中移除该线程
+      *prev = proc->sleep_next;
+      // 将该线程加入唤醒列表
+      proc->sleep_next = wakeup_list;
+      wakeup_list = proc;
+      proc = *prev; // 继续遍历下一个线程
+    } else {
+      // 继续遍历下一个线程
+      prev = &proc->sleep_next;
+      proc = proc->sleep_next;
+    }
+  }
+  kmt->spin_unlock(&sleep_lock);
+  // 唤醒所有到期的线程
+  for (proc_t *proc = wakeup_list; proc != NULL;) {
+    proc_t *next = proc->sleep_next;
+    proc->sleep_next = NULL;
+    kmt->sem_signal(&proc->sleep_sem);
+    proc = next;
+  }
+  // 定时路径顺带回收已经死亡并脱离宿主核的进程
+  graveyard_reap();
+  // 返回 NULL，表示不切换上下文，由当前线程继续运行
+  return NULL;
+}
+
+// 将 user.h 的 PROT_* 翻译为 x86-64 PTE 权限位（地址位由调用方保留）
+static uint64_t upage_pte_prot_bits(int prot) {
+  if (!(prot & (PROT_READ | PROT_WRITE))) {
+    // PROT_NONE：清除 PTE_P，用户访问时触发 #PF
+    return 0;
+  }
+  uint64_t bits = UPAGE_PTE_P | UPAGE_PTE_U; // 用户态可读即 P|U
+  if (prot & PROT_WRITE) {
+    bits |= UPAGE_PTE_W;
+  }
+  return bits;
+}
+
+// 修改已有页的权限并刷新 TLB
+static void uproc_prot_translate(AddrSpace *as, uintptr_t va, int prot) {
+  uint64_t *pte = uproc_pte_lookup(as, va, false);
+  panic_on(!pte, "uproc_prot_translate: pte lookup failed");
+  uint64_t pa = *pte & UPAGE_PTE_ADDR_MASK;
+  panic_on(pa == 0, "uproc_prot_translate: unmapped page");
+  *pte = pa | upage_pte_prot_bits(prot);
+  uproc_tlb_flush(as, va);
+}
 
 static int uproc_kputc(task_t *task, char ch) {
   (void)task;
@@ -105,41 +332,224 @@ static int64_t uproc_uptime(task_t *task) {
   return (int64_t)(io_read(AM_TIMER_UPTIME).us / 1000);
 }
 
-// 步骤 3 的最小退出：把线程标记为 TASK_DEAD 后永远切走。
-// TODO(步骤 5): 记录退出码、唤醒父进程 wait，并回收地址空间与内核栈。
+// 步骤 5: 记录退出码、唤醒父进程 wait，并回收地址空间与内核栈。
 static int uproc_exit(task_t *task, int status) {
-  (void)status;
   panic_on(!task || !task->proc, "uproc_exit: invalid task");
+  proc_t *proc = task->proc;
+
+  // 退出清理期间关中断，防止在拆卸地址空间时被时钟中断抢占并重新入队
+  iset(false);
+
+  kmt->spin_lock(&proc_lock);
+  proc->state = PROC_DYING;
+  // 从全局 PID 表中移除，避免后续 kill 找到悬空指针或重复杀已退出进程
+  if (pid_table && pid_table[proc->pid] == proc) {
+    pid_table[proc->pid] = NULL;
+  }
+
+  // 从父进程的子进程链表摘除自己，并按需通知父进程
+  proc_t *parent = proc->parent;
+  if (parent) {
+    proc_t **pp = &parent->children;
+    while (*pp && *pp != proc) {
+      pp = &(*pp)->sibling_next;
+    }
+    if (*pp == proc) {
+      *pp = proc->sibling_next;
+    }
+    proc->sibling_next = NULL;
+    proc->parent = NULL;
+    parent->alive_children--;
+    if (parent->is_waiting) {
+      parent->is_waiting = false;
+      parent->child_exit_code = status;
+      parent->has_exited_child = true;
+      kmt->sem_signal(&parent->wait_sem);
+    }
+  }
+
+  // 自己的直接子进程全部孤儿化
+  proc_t *child = proc->children;
+  while (child) {
+    proc_t *next = child->sibling_next;
+    child->parent = NULL;
+    child->sibling_next = NULL;
+    child = next;
+  }
+  proc->children = NULL;
+  proc->alive_children = 0;
+  kmt->spin_unlock(&proc_lock);
+
+  // 先切回内核页表，再释放用户物理页与页表，避免运行在即将销毁的地址空间上
+  uproc_set_cr3(kernel_cr3);
+
+  vma_t *vma = proc->vmas;
+  while (vma) {
+    for (uintptr_t addr = vma->start; addr < vma->end; addr += PGSIZE) {
+      uint64_t *pte = uproc_pte_lookup(&proc->as, addr, false);
+      if (pte && (*pte & UPAGE_PTE_P)) {
+        uintptr_t pa = *pte & UPAGE_PTE_ADDR_MASK;
+        *pte = 0;
+        upage_put((void *)pa);
+      }
+    }
+    vma_t *next = vma->next;
+    pmm->free(vma);
+    vma = next;
+  }
+  proc->vmas = NULL;
+
+  unprotect(&proc->as);
+
+  // 自己仍运行在内核栈上，移入 graveyard_list 等待后续异步回收
+  kmt->spin_lock(&proc_lock);
+  proc->next = graveyard_list;
+  graveyard_list = proc;
+  kmt->spin_unlock(&proc_lock);
 
   kmt->spin_lock(&sched_lock);
-  task->state = TASK_DEAD; // kmt_schedule 不会再把 TASK_DEAD 放回 runq
+  task->state = TASK_DEAD;
   kmt->spin_unlock(&sched_lock);
 
   iset(true); // 保证 yield 保存的 trap frame 满足 sane_context 的 IF 要求
-  yield();    // 切换离开，当前任务之后不会再被选中
+  yield(); // 切换离开，当前任务之后不会再被选中
   panic("uproc_exit: dead task was scheduled again");
   return -1;
 }
 
-// TODO(步骤 4): 非忙等定时睡眠（sleep 队列 + 时钟中断唤醒）
+// 在 trap 返回用户态前检查当前进程是否已被 kill，若是则在其自身上下文中安全退出
+static Context *uproc_check_dying(Event ev, Context *ctx) {
+  (void)ev;
+  (void)ctx;
+  task_t *cur = percpu[cpu_current()].current;
+  if (cur && cur->proc && cur->state == TASK_RUNNING &&
+      cur->proc->state == PROC_DYING) {
+    uproc_exit(cur, -1);
+  }
+  return NULL;
+}
+
+// 步骤 4: 非忙等定时睡眠（sleep 队列 + 时钟中断唤醒）
 static int uproc_sleep(task_t *task, int seconds) {
-  (void)task;
-  (void)seconds;
-  return -1;
+  if (seconds <= 0) {
+    return 0;
+  }
+  // 开启中断以便时钟中断可以唤醒睡眠的线程
+  iset(true);
+  panic_on(!ienabled(), "uproc_sleep: interrupts must be enabled for sleep");
+  // 读取当前时间
+  uint64_t now_us = io_read(AM_TIMER_UPTIME).us;
+  uint64_t wakeup_us = now_us + (uint64_t)seconds * 1000000ULL;
+  // 当前任务进入睡眠队列，设置唤醒时间
+  proc_t *proc = task->proc;
+  panic_on(!proc, "uproc_sleep: invalid task->proc");
+  proc->wake_us = wakeup_us;
+
+  kmt->spin_lock(&sleep_lock);
+  // 将任务添加到睡眠队列
+  proc->sleep_next = sleep_list;
+  sleep_list = proc;
+  kmt->spin_unlock(&sleep_lock);
+
+  // 阻塞当前任务，等待唤醒
+  kmt->sem_wait(&proc->sleep_sem);
+  // 醒来之后，根据唤醒原因判断是否是正常唤醒还是被杀死
+  if (proc->state == PROC_DYING) {
+    // 被杀死，走清理退出流程，不再返回到用户态
+    uproc_exit(task, -1);
+  }
+  return 0;
 }
 
-// TODO(步骤 5): 等待直接子进程结束（wait_sem + 退出码安全回写到用户指针）
+// 步骤 5: 等待直接子进程结束（wait_sem + 退出码安全回写到用户指针）
 static int uproc_wait(task_t *task, int *status) {
-  (void)task;
-  (void)status;
-  return -1;
+  // task 是当前线程，task->proc 是当前线程所属的进程
+  panic_on(!task || !task->proc, "uproc_wait: invalid task");
+  proc_t *proc = task->proc;
+
+  // status 非空时先校验用户地址合法性，避免消耗子进程后才报错
+  if (status &&
+      !uproc_user_range_writable(proc, (uintptr_t)status, sizeof(int))) {
+    return -1;
+  }
+
+  kmt->spin_lock(&proc_lock);
+  // 若自身已被 kill，直接走退出路径，避免在等待中永远睡死
+  if (proc->state == PROC_DYING) {
+    kmt->spin_unlock(&proc_lock);
+    uproc_exit(task, -1);
+  }
+  // 没有存活的直接子进程：立即返回 -1
+  if (proc->alive_children == 0) {
+    kmt->spin_unlock(&proc_lock);
+    return -1;
+  }
+  proc->is_waiting = true;
+  kmt->spin_unlock(&proc_lock);
+
+  int code = 0;
+  for (;;) {
+    // 阻塞等待子进程退出（子进程在 exit 中 signal wait_sem）
+    kmt->sem_wait(&proc->wait_sem);
+
+    kmt->spin_lock(&proc_lock);
+    // 若自身被标记为将死（后续 kill 唤醒），直接走退出清理
+    if (proc->state == PROC_DYING) {
+      kmt->spin_unlock(&proc_lock);
+      uproc_exit(task, -1);
+    }
+    // 如果等待到有子进程退出，读取退出码并清理标记，返回到用户态
+    if (proc->has_exited_child) {
+      code = proc->child_exit_code;
+      proc->has_exited_child = false;
+      proc->is_waiting = false;
+      kmt->spin_unlock(&proc_lock);
+      break;
+    }
+    // 非子进程退出导致的伪唤醒：重新登记等待
+    proc->is_waiting = true;
+    kmt->spin_unlock(&proc_lock);
+  }
+
+  if (status) {
+    if (!uproc_copy_to_user(proc, (uintptr_t)status, &code, sizeof(code))) {
+      return -1;
+    }
+  }
+  return 0;
 }
 
-// TODO(步骤 5): 按 PID 查找并终止目标进程（含自杀）
+// 步骤 5: 按 PID 查找并终止目标进程（含自杀）
 static int uproc_kill(task_t *task, int pid) {
-  (void)task;
-  (void)pid;
-  return -1;
+  panic_on(!task || !task->proc, "uproc_kill: invalid task");
+  proc_t *self = task->proc;
+
+  // 自杀：直接走退出清理路径（永不返回）
+  if (pid == self->pid) {
+    uproc_exit(task, -1);
+    return 0;
+  }
+  if (pid <= 0 || pid > MAX_PID) {
+    return -1;
+  }
+
+  kmt->spin_lock(&proc_lock);
+  proc_t *target = pid_table[pid];
+  // 不存在、已退出或正在退出（含纯内核线程不在表中）均返回 -1
+  if (!target || target->state != PROC_ALIVE) {
+    kmt->spin_unlock(&proc_lock);
+    return -1;
+  }
+
+  // 只标记为将死，由目标进程在安全时机自行执行 uproc_exit
+  target->state = PROC_DYING;
+  // 若目标进程正在 sleep 或 wait，则唤醒它，让它自己退出
+  if (target->is_waiting) {
+    target->is_waiting = false;
+    kmt->sem_signal(&target->wait_sem);
+  }
+  kmt->spin_unlock(&proc_lock);
+  return 0;
 }
 
 // TODO(步骤 7): VMA 管理与 MAP_PRIVATE / MAP_SHARED / MAP_UNMAP
@@ -161,7 +571,13 @@ static int uproc_fork(task_t *task) {
 
 static void uproc_init(void) {
   kmt->spin_init(&proc_lock, "proc_lock");
+  kmt->spin_init(&sleep_lock, "sleep_lock");
   kmt->spin_init(&ref_lock, "ref_lock");
+  // 初始化 PID 映射表
+  pid_table = (proc_t **)pmm->alloc((MAX_PID + 1) * sizeof(proc_t *));
+  panic_on(!pid_table, "uproc_init: failed to allocate pid_table");
+  memset(pid_table, 0, (MAX_PID + 1) * sizeof(proc_t *));
+  pid_cursor = 1; // 初始化 PID 分配游标为 1，保留 0 给内核进程
   // 创建第一个用户进程
   proc_t *init_proc = (proc_t *)pmm->alloc(sizeof(proc_t));
   panic_on(!init_proc, "uproc_init: failed to allocate init proc");
@@ -171,9 +587,15 @@ static void uproc_init(void) {
   init_proc->task = NULL;
   init_proc->vmas = NULL;
   init_proc->parent = NULL;
+  init_proc->children = NULL;
+  init_proc->sibling_next = NULL;
   init_proc->alive_children = 0;
   init_proc->child_exit_code = -1;
   init_proc->has_exited_child = false;
+  init_proc->is_waiting = false;
+  init_proc->sleep_next = NULL;
+  // 记录第一个用户进程在 PID 映射表中
+  pid_table[init_proc->pid] = init_proc;
   kmt->sem_init(&init_proc->wait_sem, "wait_sem", 0);
   kmt->sem_init(&init_proc->sleep_sem, "sleep_sem", 0);
 
@@ -185,22 +607,37 @@ static void uproc_init(void) {
 
   refcount_selfcheck();
   vme_init(vme_pgalloc, vme_pgfree);
+  // 保存内核页表根地址（vme_init 已切换到内核 PML4，后续退出时切回）
+  kernel_cr3 = uproc_get_cr3();
 
   // 为用户进程建立独立的四级页表（protect 复制内核 PML4 项）
   protect(&init_proc->as);
 
   // 加载位置无关的 _init（可能跨多页，不能假设只有 1 页）
   uintptr_t code_va = (uintptr_t)init_proc->as.area.start;
+  uintptr_t code_first_pa = 0;
   size_t code_size = ROUNDUP((size_t)_init_len, PGSIZE);
   for (size_t off = 0; off < code_size; off += PGSIZE) {
     void *pa = upage_alloc_zero();
     panic_on(!pa, "uproc_init: failed to allocate page for init code");
+    if (off == 0) {
+      code_first_pa = (uintptr_t)pa;
+    }
     size_t remain = (size_t)_init_len > off ? (size_t)_init_len - off : 0;
     size_t copylen = remain < PGSIZE ? remain : PGSIZE;
     if (copylen)
       memcpy(pa, (const char *)_init + off, copylen);
     // 注意：AM map() 接收 MMAP_* 权限位，不是 user.h 的 PROT_* 常量
     map(&init_proc->as, (void *)(code_va + off), pa, MMAP_READ | MMAP_WRITE);
+
+    // 步骤 6 自检：walker 查出的物理地址必须与加载时分配的 pa 一致
+    uint64_t *pte = uproc_pte_lookup(&init_proc->as, code_va + off, false);
+    panic_on(!pte || !(*pte & UPAGE_PTE_P), "uproc_init: code PTE missing");
+    panic_on((*pte & UPAGE_PTE_ADDR_MASK) != (uintptr_t)pa,
+             "uproc_init: code PTE physical address mismatch");
+    panic_on((*pte & (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U)) !=
+                 (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U),
+             "uproc_init: code PTE flags mismatch");
   }
   vma_t *code_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
   panic_on(!code_vma, "uproc_init: failed to allocate code vma");
@@ -216,6 +653,12 @@ static void uproc_init(void) {
     void *pa = upage_alloc_zero();
     panic_on(!pa, "uproc_init: failed to allocate user stack");
     map(&init_proc->as, (void *)va, pa, MMAP_READ | MMAP_WRITE);
+
+    // 步骤 6 自检：每个栈页的 PTE 物理地址同样需与分配的 pa 一致
+    uint64_t *pte = uproc_pte_lookup(&init_proc->as, va, false);
+    panic_on(!pte || !(*pte & UPAGE_PTE_P), "uproc_init: stack PTE missing");
+    panic_on((*pte & UPAGE_PTE_ADDR_MASK) != (uintptr_t)pa,
+             "uproc_init: stack PTE physical address mismatch");
   }
   vma_t *stack_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
   panic_on(!stack_vma, "uproc_init: failed to allocate stack vma");
@@ -228,6 +671,27 @@ static void uproc_init(void) {
   // VMA 按虚拟地址升序排列
   code_vma->next = stack_vma;
   init_proc->vmas = code_vma;
+
+  // 步骤 6 自检：验证 PROT 权限翻译、PTE 读写改与 TLB 刷新接口
+  panic_on(uproc_pte_lookup(&init_proc->as, code_va + 0x200000, false) != NULL,
+           "uproc_init: unexpected PTE for unmapped page");
+  uproc_prot_translate(&init_proc->as, code_va, PROT_READ);
+  uint64_t *code_pte = uproc_pte_lookup(&init_proc->as, code_va, false);
+  panic_on(!code_pte || !(*code_pte & UPAGE_PTE_P) ||
+               !(*code_pte & UPAGE_PTE_U) || (*code_pte & UPAGE_PTE_W),
+           "uproc_init: PROT_READ translation mismatch");
+  uproc_prot_translate(&init_proc->as, code_va, PROT_NONE);
+  code_pte = uproc_pte_lookup(&init_proc->as, code_va, false);
+  panic_on(!code_pte || (*code_pte & UPAGE_PTE_P),
+           "uproc_init: PROT_NONE translation mismatch");
+  uproc_prot_translate(&init_proc->as, code_va, PROT_READ | PROT_WRITE);
+  code_pte = uproc_pte_lookup(&init_proc->as, code_va, false);
+  panic_on(!code_pte ||
+               (*code_pte & (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U)) !=
+                   (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U) ||
+               (*code_pte & UPAGE_PTE_ADDR_MASK) != code_first_pa,
+           "uproc_init: PROT_READ|PROT_WRITE translation mismatch");
+  printf("uproc: pte walker & prot translate selfcheck PASS\n");
 
   // 为该进程创建调度线程。内核栈必须由 kmt_create_ustack 另行分配，
   // 不能与用户栈共用（ucontext 的 Context 将放在内核栈顶端）。
@@ -252,6 +716,10 @@ static void uproc_init(void) {
 
   // 注册系统调用分发器（seq 0 位于 kmt_context_save 与 kmt_schedule 之间）
   os->on_irq(0, EVENT_SYSCALL, uproc_syscall_handler);
+  // 注册定时唤醒器（seq 10 位于 kmt_context_save 与 kmt_schedule 之间）
+  os->on_irq(10, EVENT_IRQ_TIMER, uproc_timer_wakeup);
+  // 在每次 trap 返回调度前检查当前进程是否被 kill（seq 20 < IRQ_SEQ_MAX）
+  os->on_irq(20, EVENT_NULL, uproc_check_dying);
 
   // kmt_enqueue_utask 内部会自行获取 sched_lock，调用方不能重复加锁
   kmt_enqueue_utask(init_task);
@@ -263,6 +731,14 @@ static Context *uproc_syscall_handler(Event ev, Context *ctx) {
   task_t *cur = percpu[cpu_current()].current;
   panic_on(!cur || !cur->proc,
            "uproc_syscall_handler: no current task or proc");
+
+  // 已被 kill 的进程不应再执行新的系统调用，直接自毁
+  if (cur->proc->state == PROC_DYING) {
+    uproc_exit(cur, -1);
+  }
+
+  // 顺带回收已彻底离开宿主核的死亡进程
+  graveyard_reap();
 
   // 记录最外层用户态 trap frame（阻塞/被抢占返回时还要靠它恢复现场）
   cur->uctx = ctx;

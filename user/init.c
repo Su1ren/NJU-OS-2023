@@ -1,7 +1,12 @@
 #include "ulib.h"
 
 int main() {
-  // Example:
-  // printf("pid = %d\n", getpid());
-  return 0;
+  if (kill(12345) != -1) {
+    kputc('F');
+    return -1;
+  }
+  kputc('K');
+  kill(getpid());
+  kputc('!'); // kill(self) 成功时不应返回到这里
+  return -1;
 }
