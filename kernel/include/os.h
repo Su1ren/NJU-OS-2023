@@ -33,6 +33,8 @@
 #define PGSIZE (1 << 12)
 #define IRQ_SEQ_MIN (-2147483647 - 1)
 #define IRQ_SEQ_MAX 2147483647
+#define MAX(x, y) ((x) > (y) ? (x) : (y))
+#define MIN(x, y) ((x) < (y) ? (x) : (y))
 
 enum task_state {
   TASK_UNUSED = 0,

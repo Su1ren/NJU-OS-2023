@@ -43,6 +43,8 @@ static proc_t *graveyard_list =
     NULL; // 垃圾进程队列，所有已经退出的进程都在这里排队
 
 static Context *uproc_syscall_handler(Event ev, Context *ctx);
+static uint64_t *uproc_fault_page(proc_t *proc, uintptr_t fault_va, bool write);
+static int uproc_exit(task_t *task, int status);
 
 // 虚拟内存页分配
 static void *vme_pgalloc(int size) { return pmm->alloc(size); }
@@ -86,6 +88,7 @@ static void upage_put(void *pa) {
   }
 }
 
+#ifdef DEBUG_LOCAL
 static int upage_count(void *pa) {
   kmt->spin_lock(&ref_lock);
   int count = page_refcnt[(uintptr_t)pa / PGSIZE];
@@ -117,6 +120,7 @@ static void refcount_selfcheck(void) {
            "refcount_selfcheck: count after last put != 0");
   printf("uproc: page_refcnt selfcheck PASS\n");
 }
+#endif
 
 // 4 级页表遍历：返回 va 对应的叶子 PTE 指针。
 // 注意 as->ptr 低 12 位带有 PTE_P | PTE_U，必须先清除。
@@ -190,7 +194,11 @@ static bool uproc_copy_to_user(proc_t *proc, uintptr_t uva, const void *src,
     uintptr_t page_va = uva & ~(uintptr_t)(PGSIZE - 1); // uva 对齐到页边界
     // 查询页表，获取物理页帧地址
     uint64_t *pte = uproc_pte_lookup(&proc->as, page_va, false);
-    // pte 是页表项指针，指向物理页帧地址
+    // pte 是页表项指针，指向物理页帧地址；
+    // 若页尚未映射（demand paging）或为只读 COW 页，先尝试补页/分裂
+    if (!pte || !(*pte & UPAGE_PTE_P) || !(*pte & UPAGE_PTE_W)) {
+      pte = uproc_fault_page(proc, page_va, true);
+    }
     if (!pte || !(*pte & UPAGE_PTE_P)) {
       return false;
     }
@@ -211,7 +219,7 @@ static bool uproc_copy_to_user(proc_t *proc, uintptr_t uva, const void *src,
 static void uproc_tlb_flush(AddrSpace *as, uintptr_t va) {
   // 只有该地址空间正在当前 CPU 生效时，才需要刷新当前 TLB
   uintptr_t root = (uintptr_t)as->ptr & UPAGE_PTE_ADDR_MASK;
-  if (uproc_get_cr3() == root) {
+  if ((uproc_get_cr3() & UPAGE_PTE_ADDR_MASK) == root) {
     invlpg(va);
   }
 }
@@ -305,7 +313,8 @@ static uint64_t upage_pte_prot_bits(int prot) {
   return bits;
 }
 
-// 修改已有页的权限并刷新 TLB
+#ifdef DEBUG_LOCAL
+// 修改已有页的权限并刷新 TLB（仅调试自检使用）
 static void uproc_prot_translate(AddrSpace *as, uintptr_t va, int prot) {
   uint64_t *pte = uproc_pte_lookup(as, va, false);
   panic_on(!pte, "uproc_prot_translate: pte lookup failed");
@@ -313,6 +322,111 @@ static void uproc_prot_translate(AddrSpace *as, uintptr_t va, int prot) {
   panic_on(pa == 0, "uproc_prot_translate: unmapped page");
   *pte = pa | upage_pte_prot_bits(prot);
   uproc_tlb_flush(as, va);
+}
+#endif
+
+// 处理一次用户页错误：校验 VMA 权限、按需补页；写只读私有页时执行 COW 分裂。
+// 返回满足访问权限的叶子 PTE；非法访问或内存不足时返回 NULL。
+static uint64_t *uproc_fault_page(proc_t *proc, uintptr_t fault_va,
+                                  bool write) {
+  AddrSpace *as = &proc->as;
+  uintptr_t pgsize = (uintptr_t)as->pgsize;
+  uintptr_t page_va = ROUNDDOWN(fault_va, pgsize); // 找到页对齐的虚拟地址
+  vma_t *vma = uproc_find_vma(proc, page_va);
+  if (!vma) {
+    return NULL;
+  }
+  // 检查访问权限：写访问必须有 PROT_WRITE，读访问必须有 PROT_READ 或 PROT_WRITE
+  if (write) {
+    if (!(vma->prot & PROT_WRITE)) {
+      return NULL;
+    }
+  } else {
+    if (!(vma->prot & (PROT_READ | PROT_WRITE))) {
+      return NULL;
+    }
+  }
+
+  uint64_t *pte = uproc_pte_lookup(as, page_va, false);
+  // 页不存在或不可访问：按 VMA 权限补页（demand paging）
+  if (!pte || !(*pte & UPAGE_PTE_P)) {
+    // Demand paging：首次访问时分配清零物理页并按 VMA 权限建立映射
+    void *pa = upage_alloc_zero();
+    if (!pa) {
+      return NULL;
+    }
+    pte = uproc_pte_lookup(as, page_va, true);
+    if (!pte) {
+      upage_put(pa);
+      return NULL;
+    }
+    *pte =
+        ((uintptr_t)pa & UPAGE_PTE_ADDR_MASK) | upage_pte_prot_bits(vma->prot);
+    uproc_tlb_flush(as, page_va);
+    return pte;
+  }
+
+  // 页已存在但不可写：MAP_PRIVATE 可写映射走 Copy-on-Write
+  if (write && !(*pte & UPAGE_PTE_W)) {
+    if (vma->flags != MAP_PRIVATE || !(vma->prot & PROT_WRITE)) {
+      return NULL;
+    }
+    uintptr_t old_pa = *pte & UPAGE_PTE_ADDR_MASK;
+    if (old_pa == 0) {
+      return NULL;
+    }
+
+    // 引用计数为 1 表示已独占，直接原地恢复可写
+    kmt->spin_lock(&ref_lock);
+    int refcnt = page_refcnt[old_pa / pgsize];
+    if (refcnt == 1) {
+      *pte |= UPAGE_PTE_W;
+      kmt->spin_unlock(&ref_lock);
+      uproc_tlb_flush(as, page_va);
+      return pte;
+    }
+    kmt->spin_unlock(&ref_lock);
+
+    // 仍被其他进程共享：分配新页并复制内容后改指新页
+    void *new_pa = upage_alloc_zero();
+    if (!new_pa) {
+      return NULL;
+    }
+    memcpy(new_pa, (void *)old_pa, pgsize);
+    // 释放旧页引用计数，更新页表项为新页并刷新 TLB
+    upage_put((void *)old_pa);
+    *pte = ((uintptr_t)new_pa & UPAGE_PTE_ADDR_MASK) |
+           upage_pte_prot_bits(vma->prot);
+    uproc_tlb_flush(as, page_va);
+    return pte;
+  }
+
+  return pte;
+}
+
+// 步骤 8: 页错误回调（Demand Paging + 写时复制 + 非法访存隔离）
+static Context *uproc_pagefault_handler(Event ev, Context *ctx) {
+  panic_on(ev.event != EVENT_PAGEFAULT,
+           "uproc_pagefault_handler: not a page fault");
+  // 内核态缺页说明内核代码有 bug，直接 panic 暴露
+  if (!ctx || (ctx->cs & 3) != 3) {
+    panic("uproc_pagefault_handler: kernel mode page fault");
+  }
+  task_t *cur = percpu[cpu_current()].current;
+  if (!cur || !cur->proc) {
+    panic("uproc_pagefault_handler: page fault without user proc");
+  }
+  if (cur->proc->state == PROC_DYING) {
+    uproc_exit(cur, -1);
+  }
+
+  bool write = (ev.cause & MMAP_WRITE) != 0;
+  uint64_t *pte = uproc_fault_page(cur->proc, (uintptr_t)ev.ref, write);
+  if (!pte) {
+    // 非法访存：只杀死当前进程，不影响内核和其他进程
+    uproc_exit(cur, -1);
+  }
+  return NULL;
 }
 
 static int uproc_kputc(task_t *task, char ch) {
@@ -387,10 +501,12 @@ static int uproc_exit(task_t *task, int status) {
   while (vma) {
     for (uintptr_t addr = vma->start; addr < vma->end; addr += PGSIZE) {
       uint64_t *pte = uproc_pte_lookup(&proc->as, addr, false);
-      if (pte && (*pte & UPAGE_PTE_P)) {
+      if (pte) {
         uintptr_t pa = *pte & UPAGE_PTE_ADDR_MASK;
         *pte = 0;
-        upage_put((void *)pa);
+        if (pa != 0) {
+          upage_put((void *)pa);
+        }
       }
     }
     vma_t *next = vma->next;
@@ -552,21 +668,442 @@ static int uproc_kill(task_t *task, int pid) {
   return 0;
 }
 
-// TODO(步骤 7): VMA 管理与 MAP_PRIVATE / MAP_SHARED / MAP_UNMAP
-static void *uproc_mmap(task_t *task, void *addr, int length, int prot,
-                        int flags) {
-  (void)task;
-  (void)addr;
-  (void)length;
-  (void)prot;
-  (void)flags;
-  return NULL;
+// 解除单页映射并扣减物理页引用计数（若 PTE 中存在物理页帧号）
+static void uproc_unmap_page(proc_t *proc, uintptr_t va) {
+  uint64_t *pte = uproc_pte_lookup(&proc->as, va, false);
+  if (!pte) {
+    return;
+  }
+  uintptr_t pa = *pte & UPAGE_PTE_ADDR_MASK;
+  *pte = 0;
+  if (pa != 0) {
+    upage_put((void *)pa);
+    uproc_tlb_flush(&proc->as, va);
+  }
 }
 
-// TODO(步骤 8): fork + 写时复制（COW）
-static int uproc_fork(task_t *task) {
-  (void)task;
+// 向进程页表安装一个页映射并刷新 TLB
+static bool uproc_map_page(proc_t *proc, uintptr_t va, void *pa, int prot) {
+  uint64_t *pte = uproc_pte_lookup(&proc->as, va, true);
+  if (!pte) {
+    return false;
+  }
+  panic_on((*pte & UPAGE_PTE_ADDR_MASK) != 0,
+           "uproc_map_page: page already mapped");
+  *pte = ((uintptr_t)pa & UPAGE_PTE_ADDR_MASK) | upage_pte_prot_bits(prot);
+  uproc_tlb_flush(&proc->as, va);
+  return true;
+}
+
+// 步骤 7: VMA 管理与 MAP_PRIVATE / MAP_SHARED / MAP_UNMAP
+// 用户虚拟地址空间的动态区间分配、属性维护和局部裁剪（UNMAP）
+static void *uproc_mmap(task_t *task, void *addr, int length, int prot,
+                        int flags) {
+  panic_on(!task || !task->proc, "uproc_mmap: invalid task");
+  proc_t *proc = task->proc;
+  AddrSpace *as = &proc->as;
+  uintptr_t pgsize = (uintptr_t)as->pgsize;
+  uintptr_t area_start = (uintptr_t)as->area.start;
+  uintptr_t area_end = (uintptr_t)as->area.end;
+
+  if (flags == MAP_PRIVATE || flags == MAP_SHARED) {
+    if (length <= 0) {
+      return NULL;
+    }
+    uintptr_t request = (uintptr_t)addr;
+    if (request > area_end) {
+      return NULL;
+    }
+    // addr 不是对齐地址时向上对齐，保证返回地址 >= addr
+    uintptr_t hint =
+        request <= area_start ? area_start : ROUNDUP(request, pgsize);
+    if (hint < area_start || hint >= area_end) {
+      return NULL;
+    }
+    size_t size = ROUNDUP((size_t)length, (size_t)pgsize);
+    if (size > (size_t)(area_end - hint)) {
+      return NULL;
+    }
+
+    // 在按地址升序的 VMA 链表中查找第一个满足 [base, base+size) 的空洞
+    uintptr_t base = hint;
+    vma_t *prev = NULL;
+    vma_t *v = proc->vmas;
+    while (v) {
+      if (base + size <= v->start) {
+        break;
+      }
+      if (base >= v->end) {
+        prev = v;
+        v = v->next;
+        continue;
+      }
+      // 与当前 VMA 重叠，向后移动到其末尾重新检查
+      base = ROUNDUP(v->end, pgsize);
+      prev = v;
+      v = v->next;
+      if (base > area_end || size > area_end - base) {
+        return NULL;
+      }
+    }
+    if (base > area_end || size > area_end - base) {
+      return NULL;
+    }
+
+    vma_t *new_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
+    if (!new_vma) {
+      return NULL;
+    }
+    new_vma->start = base;
+    new_vma->end = base + size;
+    new_vma->prot = prot;
+    new_vma->flags = flags;
+    new_vma->next = NULL;
+
+    // MAP_PRIVATE 采用 demand paging：只建立 VMA，首次访问由 #PF 补页。
+    // MAP_SHARED 立即分配清零物理页（fork 时父子可直接共享同一物理页）。
+    // PROT_NONE 两种情况均不分配物理页，访问时由 #PF 判定为非法访问。
+    uint64_t pte_bits = upage_pte_prot_bits(prot);
+    if (flags == MAP_SHARED && pte_bits != 0) {
+      for (uintptr_t va = base; va < base + size; va += pgsize) {
+        void *pa = upage_alloc_zero();
+        // 如果分配失败，需要回滚已经建立的映射
+        if (!pa || !uproc_map_page(proc, va, pa, prot)) {
+          if (pa) {
+            upage_put(pa);
+          }
+          // 回滚已经建立的映射
+          for (uintptr_t rb = base; rb < va; rb += pgsize) {
+            uproc_unmap_page(proc, rb);
+          }
+          pmm->free(new_vma);
+          return NULL;
+        }
+      }
+    }
+
+    new_vma->next = v;
+    if (prev) {
+      prev->next = new_vma;
+    } else {
+      proc->vmas = new_vma;
+    }
+    return (void *)base;
+  }
+
+  if (flags == MAP_UNMAP) {
+    if (length <= 0 || addr == NULL) {
+      return (void *)-1;
+    }
+    uintptr_t raw_start = (uintptr_t)addr;
+    if (raw_start < area_start || raw_start >= area_end ||
+        (uintptr_t)length > area_end - raw_start) {
+      return (void *)-1;
+    }
+    uintptr_t ustart = ROUNDUP(raw_start, pgsize);
+    uintptr_t uend = ROUNDUP(raw_start + (uintptr_t)length, pgsize);
+    if (ustart >= uend || uend > area_end) {
+      return (void *)-1;
+    }
+
+    // 第一遍：只做校验，要求 [ustart, uend) 每一页都连续地被 VMA 覆盖
+    {
+      uintptr_t cur = ustart;
+      vma_t *scan = proc->vmas;
+      while (cur < uend) {
+        while (scan && scan->end <= cur) {
+          scan = scan->next;
+        }
+        if (!scan || scan->start > cur) {
+          return (void *)-1;
+        }
+        cur = MIN(scan->end, uend);
+      }
+    }
+
+    // 若单个 VMA 被从中间挖洞，需要额外分配一个右半 VMA 节点；
+    // 在任何修改之前分配，保证校验/分配失败时不破坏现有映射。
+    vma_t *split_node = NULL;
+    for (vma_t *scan = proc->vmas; scan; scan = scan->next) {
+      if (scan->end <= ustart) {
+        continue;
+      }
+      if (scan->start >= uend) {
+        break;
+      }
+      if (scan->start < ustart && scan->end > uend) {
+        split_node = (vma_t *)pmm->alloc(sizeof(vma_t));
+        if (!split_node) {
+          return (void *)-1;
+        }
+        break;
+      }
+    }
+
+    // 第二遍：逐页解除 PTE、扣减物理页引用，并裁剪/删除/拆分 VMA
+    vma_t **link = &proc->vmas;
+    vma_t *v = proc->vmas;
+    while (v && v->end <= ustart) {
+      link = &v->next;
+      v = v->next;
+    }
+    while (v && v->start < uend) {
+      uintptr_t os = MAX(v->start, ustart);
+      uintptr_t oe = MIN(v->end, uend);
+      for (uintptr_t va = os; va < oe; va += pgsize) {
+        uproc_unmap_page(proc, va);
+      }
+
+      if (v->start >= ustart && v->end <= uend) {
+        // 整段 VMA 被删除
+        vma_t *dead = v;
+        *link = v->next;
+        v = v->next;
+        pmm->free(dead);
+      } else if (v->start < ustart && v->end > uend) {
+        // 中间挖洞：拆成左右两个 VMA
+        vma_t *right = split_node;
+        split_node = NULL;
+        right->start = uend;
+        right->end = v->end;
+        right->prot = v->prot;
+        right->flags = v->flags;
+        right->next = v->next;
+        v->end = ustart;
+        v->next = right;
+        link = &right->next;
+        v = right->next;
+      } else if (v->start < ustart) {
+        // 只删除 VMA 的尾部 [ustart, v->end)
+        v->end = ustart;
+        link = &v->next;
+        v = v->next;
+      } else {
+        // 只删除 VMA 的头部 [v->start, uend)
+        v->start = uend;
+        link = &v->next;
+        v = v->next;
+      }
+    }
+    if (split_node) {
+      pmm->free(split_node);
+    }
+    return NULL;
+  }
+
+  return (void *)-1;
+}
+
+// 在 proc_lock 下循环分配一个空闲 PID，避免立即复用刚退出进程的 PID
+static int pid_alloc_locked(void) {
+  for (int i = 0; i < MAX_PID; i++) {
+    pid_cursor++;
+    if (pid_cursor > MAX_PID) {
+      pid_cursor = 1;
+    }
+    if (!pid_table[pid_cursor]) {
+      return pid_cursor;
+    }
+  }
   return -1;
+}
+
+// fork 失败时回收子进程已经建立的 VMA、页表、内核栈与结构体
+static void fork_free_child(proc_t *child, task_t *child_task) {
+  if (child) {
+    vma_t *v = child->vmas;
+    while (v) {
+      for (uintptr_t va = v->start; va < v->end; va += PGSIZE) {
+        uint64_t *pte = uproc_pte_lookup(&child->as, va, false);
+        if (pte) {
+          uintptr_t pa = *pte & UPAGE_PTE_ADDR_MASK;
+          *pte = 0;
+          if (pa != 0) {
+            upage_put((void *)pa);
+          }
+        }
+      }
+      vma_t *next = v->next;
+      pmm->free(v);
+      v = next;
+    }
+    child->vmas = NULL;
+    if (child->as.ptr) {
+      unprotect(&child->as);
+    }
+  }
+  if (child_task) {
+    if (child_task->stack_base) {
+      pmm->free(child_task->stack_base);
+      child_task->stack_base = NULL;
+    }
+    pmm->free(child_task);
+  }
+  if (child) {
+    pmm->free(child);
+  }
+}
+
+// fork 失败回滚：若本次 fork 清掉了父进程私有页的 PTE_W，
+// 且物理页现在只剩父进程独占，则恢复可写并刷新 TLB。
+static void fork_restore_parent(proc_t *parent) {
+  bool dirty = false;
+  for (vma_t *v = parent->vmas; v; v = v->next) {
+    if (v->flags != MAP_PRIVATE || !(v->prot & PROT_WRITE)) {
+      continue;
+    }
+    for (uintptr_t va = v->start; va < v->end; va += PGSIZE) {
+      uint64_t *pte = uproc_pte_lookup(&parent->as, va, false);
+      if (!pte || !(*pte & UPAGE_PTE_P) || (*pte & UPAGE_PTE_W)) {
+        continue;
+      }
+      uintptr_t pa = *pte & UPAGE_PTE_ADDR_MASK;
+      if (pa == 0) {
+        continue;
+      }
+      kmt->spin_lock(&ref_lock);
+      if (page_refcnt[pa / PGSIZE] == 1) {
+        *pte |= UPAGE_PTE_W;
+        dirty = true;
+      }
+      kmt->spin_unlock(&ref_lock);
+    }
+  }
+  if (dirty) {
+    uintptr_t root = (uintptr_t)parent->as.ptr & UPAGE_PTE_ADDR_MASK;
+    if ((uproc_get_cr3() & UPAGE_PTE_ADDR_MASK) == root) {
+      uproc_set_cr3(root);
+    }
+  }
+}
+
+// 步骤 8: fork + 写时复制（COW）
+static int uproc_fork(task_t *task) {
+  panic_on(!task || !task->proc, "uproc_fork: invalid task");
+  proc_t *parent = task->proc;
+
+  // 步骤 1: 分配并初始化子进程 proc_t 与 task_t
+  proc_t *child = (proc_t *)pmm->alloc(sizeof(proc_t));
+  if (!child) {
+    return -1;
+  }
+  memset(child, 0, sizeof(*child));
+  child->state = PROC_EMBRYO;
+  child->child_exit_code = -1;
+  kmt->sem_init(&child->wait_sem, "wait_sem", 0);
+  kmt->sem_init(&child->sleep_sem, "sleep_sem", 0);
+
+  task_t *child_task = (task_t *)pmm->alloc(sizeof(task_t));
+  if (!child_task) {
+    pmm->free(child);
+    return -1;
+  }
+  memset(child_task, 0, sizeof(*child_task));
+  kmt_create_ustack(child_task, "child");
+  child_task->proc = child;
+  child->task = child_task;
+
+  // 为用户进程建立独立的四级页表
+  protect(&child->as);
+
+  // 步骤 2a: 深拷贝父进程的 VMA 链表
+  vma_t *prev = NULL;
+  for (vma_t *v = parent->vmas; v; v = v->next) {
+    vma_t *new_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
+    if (!new_vma) {
+      fork_free_child(child, child_task);
+      return -1;
+    }
+    memcpy(new_vma, v, sizeof(vma_t));
+    new_vma->next = NULL;
+    if (prev) {
+      prev->next = new_vma;
+    } else {
+      child->vmas = new_vma;
+    }
+    prev = new_vma;
+  }
+
+  // 步骤 2b: 按 flags 分流克隆已映射的用户叶子页
+  bool parent_tlb_dirty = false;
+  for (vma_t *v = parent->vmas; v; v = v->next) {
+    for (uintptr_t va = v->start; va < v->end; va += PGSIZE) {
+      uint64_t *parent_pte = uproc_pte_lookup(&parent->as, va, false);
+      if (!parent_pte || !(*parent_pte & UPAGE_PTE_P)) {
+        continue; // 懒加载页或未映射页直接跳过，子进程访问时再缺页分配
+      }
+      uintptr_t pa = *parent_pte & UPAGE_PTE_ADDR_MASK;
+
+      // 先给子进程建立叶子 PTE（可能顺带分配中间页表页）
+      uint64_t *child_pte = uproc_pte_lookup(&child->as, va, true);
+      if (!child_pte) {
+        fork_restore_parent(parent);
+        fork_free_child(child, child_task);
+        return -1;
+      }
+
+      upage_get((void *)pa);
+      uint64_t pte_bits = upage_pte_prot_bits(v->prot);
+      if (v->flags == MAP_SHARED) {
+        // 共享页：父子权限都不变，均直接映射到同一物理页
+        *child_pte = pa | pte_bits;
+      } else {
+        // 私有页：父进程与子进程都先降级为只读，写时再触发 COW 分裂
+        if (*parent_pte & UPAGE_PTE_W) {
+          *parent_pte &= ~UPAGE_PTE_W;
+          parent_tlb_dirty = true;
+        }
+        *child_pte = pa | (pte_bits & ~UPAGE_PTE_W);
+      }
+    }
+  }
+
+  // 步骤 3: 父进程页表已被修改，重装 CR3 刷新父进程 TLB
+  if (parent_tlb_dirty) {
+    uintptr_t parent_root = (uintptr_t)parent->as.ptr & UPAGE_PTE_ADDR_MASK;
+    if ((uproc_get_cr3() & UPAGE_PTE_ADDR_MASK) == parent_root) {
+      uproc_set_cr3(parent_root);
+    }
+  }
+
+  // 步骤 4: 复制父进程的用户态 trap frame 到子进程内核栈顶
+  Context *p_uctx = task->uctx;
+  panic_on(!p_uctx, "uproc_fork: parent has no user trap frame");
+  Context *c_uctx =
+      (Context *)((char *)child_task->kstack.end - sizeof(Context));
+  *c_uctx = *p_uctx;
+  c_uctx->GPRx = 0; // 子进程 fork 返回 0
+  c_uctx->cr3 = child->as.ptr;
+  c_uctx->rsp0 = (uintptr_t)child_task->kstack.end;
+  child_task->context = c_uctx;
+  child_task->uctx = c_uctx;
+  panic_on(!sane_context(child_task, child_task->context),
+           "uproc_fork: invalid child context");
+  panic_on(!check_stack_canary(child_task),
+           "uproc_fork: child stack canary corrupted");
+
+  // 步骤 5: 分配 PID，登记父子关系与全局 PID 表，最后入调度队列
+  kmt->spin_lock(&proc_lock);
+  int pid = pid_alloc_locked();
+  if (pid < 0) {
+    kmt->spin_unlock(&proc_lock);
+    fork_restore_parent(parent);
+    fork_free_child(child, child_task);
+    return -1;
+  }
+  child->pid = pid;
+  child->state = PROC_ALIVE;
+  child->parent = parent;
+  child->sibling_next = parent->children;
+  parent->children = child;
+  parent->alive_children++;
+  pid_table[pid] = child;
+  kmt->spin_unlock(&proc_lock);
+
+  kmt_enqueue_utask(child_task);
+
+  // 步骤 6: 父进程返回子进程 PID（子进程上下文 GPRx 已设为 0）
+  return pid;
 }
 
 static void uproc_init(void) {
@@ -605,7 +1142,9 @@ static void uproc_init(void) {
   panic_on(!page_refcnt, "uproc_init: failed to allocate page_refcnt");
   memset(page_refcnt, 0, num_pages * sizeof(uint16_t));
 
+#ifdef DEBUG_LOCAL
   refcount_selfcheck();
+#endif
   vme_init(vme_pgalloc, vme_pgfree);
   // 保存内核页表根地址（vme_init 已切换到内核 PML4，后续退出时切回）
   kernel_cr3 = uproc_get_cr3();
@@ -615,14 +1154,18 @@ static void uproc_init(void) {
 
   // 加载位置无关的 _init（可能跨多页，不能假设只有 1 页）
   uintptr_t code_va = (uintptr_t)init_proc->as.area.start;
+#ifdef DEBUG_LOCAL
   uintptr_t code_first_pa = 0;
+#endif
   size_t code_size = ROUNDUP((size_t)_init_len, PGSIZE);
   for (size_t off = 0; off < code_size; off += PGSIZE) {
     void *pa = upage_alloc_zero();
     panic_on(!pa, "uproc_init: failed to allocate page for init code");
+#ifdef DEBUG_LOCAL
     if (off == 0) {
       code_first_pa = (uintptr_t)pa;
     }
+#endif
     size_t remain = (size_t)_init_len > off ? (size_t)_init_len - off : 0;
     size_t copylen = remain < PGSIZE ? remain : PGSIZE;
     if (copylen)
@@ -630,6 +1173,7 @@ static void uproc_init(void) {
     // 注意：AM map() 接收 MMAP_* 权限位，不是 user.h 的 PROT_* 常量
     map(&init_proc->as, (void *)(code_va + off), pa, MMAP_READ | MMAP_WRITE);
 
+#ifdef DEBUG_LOCAL
     // 步骤 6 自检：walker 查出的物理地址必须与加载时分配的 pa 一致
     uint64_t *pte = uproc_pte_lookup(&init_proc->as, code_va + off, false);
     panic_on(!pte || !(*pte & UPAGE_PTE_P), "uproc_init: code PTE missing");
@@ -638,6 +1182,7 @@ static void uproc_init(void) {
     panic_on((*pte & (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U)) !=
                  (UPAGE_PTE_P | UPAGE_PTE_W | UPAGE_PTE_U),
              "uproc_init: code PTE flags mismatch");
+#endif
   }
   vma_t *code_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
   panic_on(!code_vma, "uproc_init: failed to allocate code vma");
@@ -654,11 +1199,13 @@ static void uproc_init(void) {
     panic_on(!pa, "uproc_init: failed to allocate user stack");
     map(&init_proc->as, (void *)va, pa, MMAP_READ | MMAP_WRITE);
 
+#ifdef DEBUG_LOCAL
     // 步骤 6 自检：每个栈页的 PTE 物理地址同样需与分配的 pa 一致
     uint64_t *pte = uproc_pte_lookup(&init_proc->as, va, false);
     panic_on(!pte || !(*pte & UPAGE_PTE_P), "uproc_init: stack PTE missing");
     panic_on((*pte & UPAGE_PTE_ADDR_MASK) != (uintptr_t)pa,
              "uproc_init: stack PTE physical address mismatch");
+#endif
   }
   vma_t *stack_vma = (vma_t *)pmm->alloc(sizeof(vma_t));
   panic_on(!stack_vma, "uproc_init: failed to allocate stack vma");
@@ -672,6 +1219,7 @@ static void uproc_init(void) {
   code_vma->next = stack_vma;
   init_proc->vmas = code_vma;
 
+#ifdef DEBUG_LOCAL
   // 步骤 6 自检：验证 PROT 权限翻译、PTE 读写改与 TLB 刷新接口
   panic_on(uproc_pte_lookup(&init_proc->as, code_va + 0x200000, false) != NULL,
            "uproc_init: unexpected PTE for unmapped page");
@@ -692,6 +1240,7 @@ static void uproc_init(void) {
                (*code_pte & UPAGE_PTE_ADDR_MASK) != code_first_pa,
            "uproc_init: PROT_READ|PROT_WRITE translation mismatch");
   printf("uproc: pte walker & prot translate selfcheck PASS\n");
+#endif
 
   // 为该进程创建调度线程。内核栈必须由 kmt_create_ustack 另行分配，
   // 不能与用户栈共用（ucontext 的 Context 将放在内核栈顶端）。
@@ -716,6 +1265,8 @@ static void uproc_init(void) {
 
   // 注册系统调用分发器（seq 0 位于 kmt_context_save 与 kmt_schedule 之间）
   os->on_irq(0, EVENT_SYSCALL, uproc_syscall_handler);
+  // 注册页错误处理（demand paging + COW + 非法访存终止）
+  os->on_irq(0, EVENT_PAGEFAULT, uproc_pagefault_handler);
   // 注册定时唤醒器（seq 10 位于 kmt_context_save 与 kmt_schedule 之间）
   os->on_irq(10, EVENT_IRQ_TIMER, uproc_timer_wakeup);
   // 在每次 trap 返回调度前检查当前进程是否被 kill（seq 20 < IRQ_SEQ_MAX）
