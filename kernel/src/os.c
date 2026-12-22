@@ -15,6 +15,7 @@ static void os_init() {
 #ifdef L2_SELFTEST
   selftest_init();
 #endif
+  vfs->init();
 }
 
 static void os_run() {

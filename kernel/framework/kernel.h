@@ -47,6 +47,22 @@ MODULE(dev) {
     device_t *(*lookup)(const char *name);
 };
 
+struct ufs_stat;
+MODULE(vfs) {
+    void (*init)();
+    int (*write)(int fd, void *buf, int count);
+    int (*read)(int fd, void *buf, int count);
+    int (*close)(int fd);
+    int (*open)(const char *pathname, int flags);
+    int (*lseek)(int fd, int offset, int whence);
+    int (*link)(const char *oldpath, const char *newpath);
+    int (*unlink)(const char *pathname);
+    int (*fstat)(int fd, struct ufs_stat *buf);
+    int (*mkdir)(const char *pathname);
+    int (*chdir)(const char *path);
+    int (*dup)(int fd);
+};
+
 MODULE(uproc) {
     void (*init)();
     int (*kputc)(task_t *task, char ch);
