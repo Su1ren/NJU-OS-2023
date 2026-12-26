@@ -11,11 +11,14 @@ static void os_init() {
   panic_on(ienabled(), "os_init with interrupts enabled");
   pmm->init();
   kmt->init();
+#ifndef L4_VFS
   uproc->init();
-#ifdef L2_SELFTEST
+#endif
+  dev->init();
+  vfs->init();
+#ifdef L4_SELFTEST
   selftest_init();
 #endif
-  vfs->init();
 }
 
 static void os_run() {
@@ -24,7 +27,7 @@ static void os_run() {
   // 本核启动执行流即专属 idle 线程体：开中断并持续 yield，
   // 让 kmt_schedule 有机会按照全局队列调度/迁移线程。
   iset(true);
-#ifdef L2_SELFTEST
+#ifdef L4_SELFTEST
   selftest_run();
 #endif
   while (1) {

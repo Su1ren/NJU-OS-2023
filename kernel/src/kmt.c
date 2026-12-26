@@ -299,6 +299,7 @@ static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
   panic_on(!task->stack_base, "kmt_create: failed to allocate stack");
   task->kstack.start = (char *)task->stack_base;
   task->kstack.end = (char *)task->stack_base + KSTACK_SIZE;
+  task->vfs_ctx = NULL;
   // 在栈底（低地址端）预留两个 canary，防止栈溢出
   uint64_t *canary = (uint64_t *)task->kstack.start;
   canary[0] = STACK_CANARY;

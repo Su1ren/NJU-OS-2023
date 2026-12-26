@@ -17,13 +17,26 @@ include $(AM_HOME)/Makefile
 QEMU_FLAGS := $(subst cores=$(smp),cores=1,$(subst sockets=1,sockets=$(smp),$(QEMU_FLAGS)))
 include ../oslabs.mk
 
-# 本地调试/自测开关：make -C kernel DEBUG_LOCAL=1 [SELFTEST_STEP=4..9] [STEP9_DEPTH=1..5] ...
+# L4: VFS 实验通过内核线程调用 vfs API，跳过 L3 的用户态测试进程，
+# 避免 user/init.c 的测试输出干扰 VFS 验证。
+CFLAGS += -DL4_VFS
+
+# 本地调试/自测开关：make -C kernel DEBUG_LOCAL=1 [SELFTEST_STEP=1|3|4..10] [STEP9_DEPTH=1..5] ...
 # 默认不定义，保证 OJ/最终镜像不编入自测代码与调试日志。
 # 切换 DEBUG_LOCAL 或 SELFTEST_STEP 后请先 make -C kernel clean，避免旧 .o 复用。
+# L4 的步骤 4..8 与 L2 已有 selftest 编号冲突：跑 L4 步骤 4 及以上时显式传
+# L4_SELFTEST=1，src/selftest.c 会优先选择 L4 分支（步骤 1/3 仍自动开启）。
 SELFTEST_STEP ?= 10
 STEP9_DEPTH ?= 4
+L4_SELFTEST ?= 0
 ifeq ($(DEBUG_LOCAL),1)
 CFLAGS += -DDEBUG_LOCAL -DSELFTEST_STEP=$(SELFTEST_STEP) -DSTEP9_DEPTH=$(STEP9_DEPTH)
+ifneq ($(filter 1 3,$(SELFTEST_STEP)),)
+L4_SELFTEST := 1
+endif
+ifeq ($(L4_SELFTEST),1)
+CFLAGS += -DL4_SELFTEST
+endif
 endif
 
 image: git

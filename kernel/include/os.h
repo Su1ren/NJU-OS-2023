@@ -1,3 +1,6 @@
+#ifndef KERNEL_OS_H
+#define KERNEL_OS_H
+
 // When we test your kernel implementation, the framework
 // directory will be replaced. Any modifications you make
 // to its files (e.g., kernel.h) will be lost.
@@ -20,6 +23,7 @@
 
 #define MAX_CPU 8
 #define MAX_IRQ 32
+#define MAX_FDS 256 // 每个进程最多打开的文件描述符数量
 #define KSTACK_SIZE 8192
 #define STACK_CANARY 0xdeadbeefcafebabeULL
 #define TASK_MAGIC 0x5441534bU
@@ -51,6 +55,8 @@ enum proc_state {
   PROC_ZOMBIE_REAP,
 };
 
+struct vfs_ctx;
+
 typedef struct task {
   const char *name;
   Context *context;
@@ -68,6 +74,7 @@ typedef struct task {
   struct task *runq_next;
   struct task *wait_next;
   uint32_t magic;
+  struct vfs_ctx *vfs_ctx; // 所属进程的 VFS 上下文（NULL 表示内核线程）
 } task_t;
 
 bool task_check(task_t *task);
@@ -139,3 +146,5 @@ extern percpu_t percpu[MAX_CPU];
 // IRQ 回调表（按 seq 升序存放，启动期注册完毕后只读）
 extern irq_t irqs[MAX_IRQ];
 extern int irq_count;
+
+#endif /* KERNEL_OS_H */
