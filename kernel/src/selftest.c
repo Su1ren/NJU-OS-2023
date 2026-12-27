@@ -810,6 +810,222 @@ static void step4_init(void) {
   // 时钟/设备中断与抢占由 kmt 注册的上下文保存 + 调度回调处理。
 }
 
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 5)
+
+// ---------------------------------------------------------------------------
+// L4 步骤 5 验收：procfs 动态线程目录 / name / cpuinfo / meminfo / 只读限制
+// ---------------------------------------------------------------------------
+static task_t l4_step5_main_task, l4_step5_alpha_task, l4_step5_beta_task,
+    l4_step5_gamma_task, l4_step5_ephemeral_task;
+static uint8_t l4_step5_dirbuf[4096];
+static char l4_step5_filebuf[512];
+
+static bool l4_step5_has_dirent(const char *buf, int nread, const char *name) {
+  size_t len = strlen(name);
+  for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+       off += UFS_DIRENT_SIZE) {
+    const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
+    if (memcmp(de->name, name, len) == 0 && de->name[len] == '\0')
+      return true;
+  }
+  return false;
+}
+
+static void l4_step5_idle_loop(void *arg) {
+  (void)arg;
+  for (;;)
+    yield();
+}
+
+static void l4_step5_check_name_file(uint32_t tid, const char *expect) {
+  char path[64];
+  int n = snprintf(path, sizeof(path), "/proc/%u/name", (unsigned)tid);
+  panic_on(n <= 0 || n >= (int)sizeof(path), "step5: build name path failed");
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step5: open /proc/<tid>/name failed");
+  struct ufs_stat st;
+  size_t len = strlen(expect);
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 || st.type != T_FILE ||
+               st.size != len,
+           "step5: name fstat mismatch");
+  char buf[64];
+  int got = vfs->read(fd, buf, sizeof(buf));
+  panic_on(got != (int)len || memcmp(buf, expect, len) != 0,
+           "step5: name content mismatch");
+  panic_on(vfs->read(fd, buf, 1) != 0, "step5: name not at EOF");
+  panic_on(vfs->lseek(fd, 0, SEEK_END) != (int)len,
+           "step5: name SEEK_END mismatch");
+  panic_on(vfs->close(fd) != 0, "step5: close name fd failed");
+}
+
+static void l4_step5_check_tid_dir(uint32_t tid, const char *expect_name) {
+  char path[64];
+  int n = snprintf(path, sizeof(path), "/proc/%u", (unsigned)tid);
+  panic_on(n <= 0 || n >= (int)sizeof(path),
+           "step5: build tid dir path failed");
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step5: open /proc/<tid> failed");
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 || st.type != T_DIR ||
+               st.size % UFS_DIRENT_SIZE != 0 || st.size < 2 * UFS_DIRENT_SIZE,
+           "step5: tid dir fstat mismatch");
+  int dn = vfs->read(fd, (char *)l4_step5_dirbuf, sizeof(l4_step5_dirbuf));
+  panic_on(dn != (int)st.size, "step5: tid dir read size mismatch");
+  panic_on(!l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, ".") ||
+               !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, "..") ||
+               !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, "name"),
+           "step5: tid dir entries missing");
+  panic_on(vfs->read(fd, l4_step5_dirbuf, 1) != 0, "step5: tid dir not at EOF");
+  panic_on(vfs->close(fd) != 0, "step5: close tid dir failed");
+  l4_step5_check_name_file(tid, expect_name);
+}
+
+static void l4_step5_main_worker(void *arg) {
+  (void)arg;
+  struct ufs_stat st;
+  char path[64];
+  char tidbuf[16];
+
+  panic_on(
+      kmt->create(&l4_step5_alpha_task, "alpha", l4_step5_idle_loop, NULL) != 0,
+      "step5: create alpha failed");
+  panic_on(kmt->create(&l4_step5_beta_task, "beta", l4_step5_idle_loop, NULL) !=
+               0,
+           "step5: create beta failed");
+
+  /* /proc 根目录：fstat + 目录项 */
+  int pfd = vfs->open("/proc", O_RDONLY);
+  panic_on(pfd < 0, "step5: open /proc failed");
+  panic_on(vfs->fstat(pfd, &st) != 0 || st.id == 0 || st.type != T_DIR ||
+               st.size % UFS_DIRENT_SIZE != 0 || st.size < 4 * UFS_DIRENT_SIZE,
+           "step5: /proc fstat mismatch");
+  int dn = vfs->read(pfd, (char *)l4_step5_dirbuf, sizeof(l4_step5_dirbuf));
+  panic_on(dn < (int)(4 * UFS_DIRENT_SIZE), "step5: /proc read too short");
+  panic_on(!l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, ".") ||
+               !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, "..") ||
+               !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, "cpuinfo") ||
+               !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, "meminfo"),
+           "step5: /proc static entries missing");
+  uint32_t tids[3] = {l4_step5_main_task.tid, l4_step5_alpha_task.tid,
+                      l4_step5_beta_task.tid};
+  for (unsigned i = 0; i < 3; i++) {
+    int n = snprintf(tidbuf, sizeof(tidbuf), "%u", (unsigned)tids[i]);
+    panic_on(n <= 0 || n >= (int)sizeof(tidbuf), "step5: format tid failed");
+    panic_on(!l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, tidbuf),
+             "step5: tid not listed in /proc");
+  }
+  panic_on(vfs->read(pfd, l4_step5_dirbuf, 1) != 0, "step5: /proc not at EOF");
+  panic_on(vfs->close(pfd) != 0, "step5: close /proc failed");
+
+  /* /proc/<tid> 与 /proc/<tid>/name */
+  l4_step5_check_tid_dir(l4_step5_main_task.tid, "step5-main");
+  l4_step5_check_tid_dir(l4_step5_alpha_task.tid, "alpha");
+  l4_step5_check_tid_dir(l4_step5_beta_task.tid, "beta");
+
+  /* cpuinfo / meminfo */
+  static const char *info_paths[2] = {"/proc/cpuinfo", "/proc/meminfo"};
+  for (unsigned i = 0; i < 2; i++) {
+    int fd = vfs->open(info_paths[i], O_RDONLY);
+    panic_on(fd < 0, "step5: open proc info file failed");
+    panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 || st.type != T_FILE ||
+                 st.size == 0 || st.size > sizeof(l4_step5_filebuf),
+             "step5: proc info fstat mismatch");
+    int got = vfs->read(fd, l4_step5_filebuf, sizeof(l4_step5_filebuf));
+    panic_on(got != (int)st.size, "step5: proc info read size mismatch");
+    panic_on(vfs->read(fd, l4_step5_filebuf, 1) != 0,
+             "step5: proc info not at EOF");
+    panic_on(vfs->lseek(fd, 0, SEEK_END) != (int)st.size,
+             "step5: proc info SEEK_END mismatch");
+    panic_on(vfs->close(fd) != 0, "step5: close proc info failed");
+  }
+
+  /* 只读操作全部失败 */
+  int wfd = vfs->open("/proc/cpuinfo", O_RDWR);
+  panic_on(wfd < 0, "step5: open cpuinfo O_RDWR failed");
+  panic_on(vfs->write(wfd, "x", 1) >= 0, "step5: procfs write accepted");
+  panic_on(vfs->close(wfd) != 0, "step5: close cpuinfo O_RDWR failed");
+  panic_on(vfs->mkdir("/proc/newdir") >= 0, "step5: procfs mkdir accepted");
+  panic_on(vfs->unlink("/proc/cpuinfo") >= 0, "step5: procfs unlink accepted");
+  panic_on(vfs->link("/proc/cpuinfo", "/proc/cpuinfo2") >= 0,
+           "step5: procfs link accepted");
+  panic_on(vfs->open("/proc/newfile", O_CREAT | O_RDWR) >= 0,
+           "step5: procfs O_CREAT accepted");
+  panic_on(vfs->open("/proc/9999999", O_RDONLY) >= 0,
+           "step5: nonexistent tid opened");
+  int n = snprintf(path, sizeof(path), "/proc/%u", (unsigned)tids[1]);
+  panic_on(n <= 0 || n >= (int)sizeof(path), "step5: build unlink path failed");
+  panic_on(vfs->unlink(path) >= 0, "step5: unlink proc tid dir accepted");
+
+  /* chdir("/proc") 后的相对路径与 chdir("..") */
+  panic_on(vfs->chdir("/proc") != 0, "step5: chdir /proc failed");
+  n = snprintf(path, sizeof(path), "%u/name", (unsigned)tids[1]);
+  panic_on(n <= 0 || n >= (int)sizeof(path),
+           "step5: build relative path failed");
+  int rfd = vfs->open(path, O_RDONLY);
+  panic_on(rfd < 0, "step5: relative open proc tid name failed");
+  panic_on(vfs->read(rfd, l4_step5_filebuf, 16) != 5 ||
+               memcmp(l4_step5_filebuf, "alpha", 5) != 0,
+           "step5: relative read proc name mismatch");
+  panic_on(vfs->close(rfd) != 0, "step5: close relative proc fd failed");
+  panic_on(vfs->chdir("..") != 0, "step5: chdir .. from /proc failed");
+  int dfd = vfs->open("proc/cpuinfo", O_RDONLY);
+  panic_on(dfd < 0, "step5: relative open proc/cpuinfo failed");
+  panic_on(vfs->close(dfd) != 0, "step5: close relative proc/cpuinfo failed");
+
+  /* 动态创建 gamma，确认 /proc 立即反映新线程 */
+  panic_on(
+      kmt->create(&l4_step5_gamma_task, "gamma", l4_step5_idle_loop, NULL) != 0,
+      "step5: create gamma failed");
+  pfd = vfs->open("/proc", O_RDONLY);
+  panic_on(pfd < 0, "step5: reopen /proc failed");
+  dn = vfs->read(pfd, (char *)l4_step5_dirbuf, sizeof(l4_step5_dirbuf));
+  n = snprintf(tidbuf, sizeof(tidbuf), "%u", (unsigned)l4_step5_gamma_task.tid);
+  panic_on(n <= 0 || n >= (int)sizeof(tidbuf),
+           "step5: format gamma tid failed");
+  panic_on(dn < 0 || !l4_step5_has_dirent((char *)l4_step5_dirbuf, dn, tidbuf),
+           "step5: new gamma tid not visible in /proc");
+  panic_on(vfs->close(pfd) != 0, "step5: close reopened /proc failed");
+  l4_step5_check_tid_dir(l4_step5_gamma_task.tid, "gamma");
+
+  /* 线程退出竞态：smp=1 时在关闭中断下创建未调度线程，打开其 name 后
+   * teardown，确认已打开 fd 仍可安全读取（返回数据或 EOF），且不会 panic。 */
+  if (cpu_count() == 1) {
+    bool was = ienabled();
+    iset(false);
+    panic_on(kmt->create(&l4_step5_ephemeral_task, "ephemeral",
+                         l4_step5_idle_loop, NULL) != 0,
+             "step5: create ephemeral failed");
+    n = snprintf(path, sizeof(path), "/proc/%u/name",
+                 (unsigned)l4_step5_ephemeral_task.tid);
+    panic_on(n <= 0 || n >= (int)sizeof(path),
+             "step5: build ephemeral path failed");
+    int efd = vfs->open(path, O_RDONLY);
+    panic_on(efd < 0, "step5: open ephemeral name failed");
+    kmt->teardown(&l4_step5_ephemeral_task);
+    int en = vfs->read(efd, l4_step5_filebuf, sizeof(l4_step5_filebuf));
+    panic_on(en < 0, "step5: read after teardown returned error");
+    if (en > 0)
+      panic_on(en != 9 || memcmp(l4_step5_filebuf, "ephemeral", 9) != 0,
+               "step5: read after teardown returned wrong content");
+    panic_on(vfs->close(efd) != 0, "step5: close ephemeral fd failed");
+    iset(was);
+    panic_on(vfs->open(path, O_RDONLY) >= 0,
+             "step5: torn down tid still accessible");
+  }
+
+  printf(
+      "[step5] PASS: procfs dirs/name/cpuinfo/meminfo/readonly/chdir/dynamic/"
+      "race\n");
+  for (;;)
+    yield();
+}
+
+static void l4_step5_init(void) {
+  panic_on(kmt->create(&l4_step5_main_task, "step5-main", l4_step5_main_worker,
+                       NULL) != 0,
+           "step5: create main task failed");
+}
+
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
 
 // ---------------------------------------------------------------------------
@@ -929,6 +1145,275 @@ static void step5_run(void) {
   }
 }
 
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 6)
+
+// ---------------------------------------------------------------------------
+// L4 步骤 6 验收：devfs 目录枚举 / zero / null / random / sda / 只读限制
+// ---------------------------------------------------------------------------
+static task_t l4_step6_main_task;
+static uint8_t l4_step6_dirbuf[4096];
+static uint8_t l4_step6_buf[512];
+static uint8_t l4_step6_buf2[512];
+static uint8_t l4_step6_orig[512];
+static uint8_t l4_step6_pattern[512];
+
+static bool l4_step6_has_dirent(const char *buf, int nread, const char *name) {
+  size_t len = strlen(name);
+  for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+       off += UFS_DIRENT_SIZE) {
+    const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
+    if (memcmp(de->name, name, len) == 0 && de->name[len] == '\0')
+      return true;
+  }
+  return false;
+}
+
+static bool l4_step6_all_zero(const uint8_t *p, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (p[i] != 0)
+      return false;
+  }
+  return true;
+}
+
+static void l4_step6_check_fstat_file(const char *path, uint32_t expect_size,
+                                      const char *msg) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, msg);
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 || st.type != T_FILE ||
+               st.size != expect_size,
+           msg);
+  panic_on(vfs->close(fd) != 0, msg);
+}
+
+static void l4_step6_main_worker(void *arg) {
+  (void)arg;
+  struct ufs_stat st;
+  int fd, n;
+
+  /* 1. /dev 目录枚举、fstat 与 EOF */
+  int dfd = vfs->open("/dev", O_RDONLY);
+  panic_on(dfd < 0, "step6: open /dev failed");
+  panic_on(vfs->fstat(dfd, &st) != 0 || st.id == 0 || st.type != T_DIR ||
+               st.size % UFS_DIRENT_SIZE != 0 || st.size < 6 * UFS_DIRENT_SIZE,
+           "step6: /dev fstat mismatch");
+  n = vfs->read(dfd, (char *)l4_step6_dirbuf, sizeof(l4_step6_dirbuf));
+  panic_on(n != (int)st.size, "step6: /dev read size mismatch");
+  panic_on(!l4_step6_has_dirent((char *)l4_step6_dirbuf, n, ".") ||
+               !l4_step6_has_dirent((char *)l4_step6_dirbuf, n, "..") ||
+               !l4_step6_has_dirent((char *)l4_step6_dirbuf, n, "zero") ||
+               !l4_step6_has_dirent((char *)l4_step6_dirbuf, n, "null") ||
+               !l4_step6_has_dirent((char *)l4_step6_dirbuf, n, "random") ||
+               !l4_step6_has_dirent((char *)l4_step6_dirbuf, n, "sda"),
+           "step6: /dev directory entries missing");
+  panic_on(vfs->read(dfd, l4_step6_dirbuf, 1) != 0, "step6: /dev not at EOF");
+  panic_on(vfs->close(dfd) != 0, "step6: close /dev failed");
+  panic_on(vfs->open("/dev", O_WRONLY) >= 0, "step6: /dev write-open accepted");
+  panic_on(vfs->open("/dev", O_RDWR) >= 0, "step6: /dev rdwr-open accepted");
+
+  /* 2. 未知设备与只读/目录操作必须安全失败 */
+  panic_on(vfs->open("/dev/not-exist", O_RDONLY) >= 0,
+           "step6: unknown device opened");
+  panic_on(vfs->open("/dev/not-exist", O_RDONLY | O_CREAT) >= 0,
+           "step6: O_CREAT on /dev accepted");
+  panic_on(vfs->mkdir("/dev/sub") >= 0, "step6: mkdir on /dev accepted");
+  panic_on(vfs->link("/dev/zero", "/dev/zero2") >= 0,
+           "step6: link on /dev accepted");
+  panic_on(vfs->unlink("/dev/zero") >= 0, "step6: unlink on /dev accepted");
+
+  /* 3. /dev 挂载点、相对路径与 . / .. */
+  panic_on(vfs->chdir("/dev") != 0, "step6: chdir /dev failed");
+  fd = vfs->open("zero", O_RDONLY);
+  panic_on(fd < 0, "step6: relative open dev/zero failed");
+  panic_on(vfs->close(fd) != 0, "step6: close relative zero failed");
+  panic_on(vfs->chdir("..") != 0, "step6: chdir .. from /dev failed");
+  fd = vfs->open("dev/zero", O_RDONLY);
+  panic_on(fd < 0, "step6: relative open dev/zero after .. failed");
+  panic_on(vfs->close(fd) != 0, "step6: close dev/zero after .. failed");
+  fd = vfs->open("/dev/.", O_RDONLY);
+  panic_on(fd < 0, "step6: open /dev/. failed");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/. failed");
+  fd = vfs->open("/dev/..", O_RDONLY);
+  panic_on(fd < 0, "step6: open /dev/.. failed");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/.. failed");
+  panic_on(vfs->chdir("/") != 0, "step6: chdir / failed");
+
+  /* 4. sda 几何与各设备 fstat */
+  device_t *sda = dev->lookup("sda");
+  panic_on(!sda || !sda->ptr, "step6: sda device not ready");
+  sd_t *sd = sda->ptr;
+  uint64_t disk_bytes64 = (uint64_t)sd->blkcnt * (uint64_t)sd->blksz;
+  panic_on(disk_bytes64 <= UFS_BASE + UFS_BLOCK_SIZE ||
+               disk_bytes64 > INT32_MAX,
+           "step6: invalid disk size");
+  uint32_t disk_bytes = (uint32_t)disk_bytes64;
+  l4_step6_check_fstat_file("/dev/zero", 0, "step6: /dev/zero fstat mismatch");
+  l4_step6_check_fstat_file("/dev/null", 0, "step6: /dev/null fstat mismatch");
+  l4_step6_check_fstat_file("/dev/random", 0,
+                            "step6: /dev/random fstat mismatch");
+  l4_step6_check_fstat_file("/dev/sda", disk_bytes,
+                            "step6: /dev/sda fstat mismatch");
+
+  /* 5. zero：只读、连续 64/512 字节全 0、写失败 */
+  fd = vfs->open("/dev/zero", O_RDONLY);
+  panic_on(fd < 0, "step6: open /dev/zero failed");
+  memset(l4_step6_buf, 0xA5, sizeof(l4_step6_buf));
+  n = vfs->read(fd, l4_step6_buf, 64);
+  panic_on(n != 64 || !l4_step6_all_zero(l4_step6_buf, 64),
+           "step6: zero 64-byte read not zero");
+  memset(l4_step6_buf, 0x5A, sizeof(l4_step6_buf));
+  n = vfs->read(fd, l4_step6_buf, 512);
+  panic_on(n != 512 || !l4_step6_all_zero(l4_step6_buf, 512),
+           "step6: zero 512-byte read not zero");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/zero failed");
+  int zwfd = vfs->open("/dev/zero", O_RDWR);
+  panic_on(zwfd < 0, "step6: open /dev/zero rw failed");
+  panic_on(vfs->write(zwfd, "x", 1) >= 0, "step6: write /dev/zero accepted");
+  panic_on(vfs->close(zwfd) != 0, "step6: close /dev/zero rw failed");
+
+  /* 6. null：写丢弃返回 count，读返回 0 */
+  fd = vfs->open("/dev/null", O_RDWR);
+  panic_on(fd < 0, "step6: open /dev/null failed");
+  memset(l4_step6_buf, 0x3C, sizeof(l4_step6_buf));
+  panic_on(vfs->write(fd, l4_step6_buf, 128) != 128,
+           "step6: write /dev/null 128 failed");
+  panic_on(vfs->write(fd, l4_step6_buf, 512) != 512,
+           "step6: write /dev/null 512 failed");
+  memset(l4_step6_buf2, 0xCC, sizeof(l4_step6_buf2));
+  panic_on(vfs->read(fd, l4_step6_buf2, 64) != 0,
+           "step6: read /dev/null not EOF");
+  panic_on(vfs->lseek(fd, 0, SEEK_SET) != 0, "step6: lseek /dev/null failed");
+  panic_on(vfs->read(fd, l4_step6_buf2, 1) != 0,
+           "step6: reread /dev/null not EOF");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/null failed");
+
+  /* 7. random：返回 count、不恒 0、两次读取不完全相同、写失败 */
+  fd = vfs->open("/dev/random", O_RDONLY);
+  panic_on(fd < 0, "step6: open /dev/random failed");
+  memset(l4_step6_buf, 0, sizeof(l4_step6_buf));
+  memset(l4_step6_buf2, 0, sizeof(l4_step6_buf2));
+  n = vfs->read(fd, l4_step6_buf, 64);
+  panic_on(n != 64 || l4_step6_all_zero(l4_step6_buf, 64),
+           "step6: random read all zero or short");
+  n = vfs->read(fd, l4_step6_buf2, 64);
+  panic_on(n != 64 || l4_step6_all_zero(l4_step6_buf2, 64),
+           "step6: second random read all zero or short");
+  panic_on(memcmp(l4_step6_buf, l4_step6_buf2, 64) == 0,
+           "step6: consecutive random reads identical");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/random failed");
+  int rwfd = vfs->open("/dev/random", O_RDWR);
+  panic_on(rwfd < 0, "step6: open /dev/random rw failed");
+  panic_on(vfs->write(rwfd, "x", 1) >= 0, "step6: write /dev/random accepted");
+  panic_on(vfs->close(rwfd) != 0, "step6: close /dev/random rw failed");
+
+  /* 8. sda：已知偏移读取、与 raw device 字节一致、lseek 与边界 */
+  fd = vfs->open("/dev/sda", O_RDONLY);
+  panic_on(fd < 0, "step6: open /dev/sda failed");
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 || st.type != T_FILE ||
+               st.size != disk_bytes,
+           "step6: /dev/sda fstat mismatch");
+  panic_on(vfs->lseek(fd, (int)UFS_BASE, SEEK_SET) != (int)UFS_BASE,
+           "step6: sda lseek superblock failed");
+  struct ufs_sb sb_img;
+  n = vfs->read(fd, &sb_img, sizeof(sb_img));
+  panic_on(n != (int)sizeof(sb_img), "step6: sda superblock read failed");
+  panic_on(sb_img.magic != UFS_MAGIC || sb_img.version != UFS_VERSION ||
+               sb_img.block_size != UFS_BLOCK_SIZE ||
+               sb_img.fs_base != UFS_BASE,
+           "step6: sda superblock content mismatch");
+  uint8_t raw_sb[sizeof(struct ufs_sb)];
+  panic_on(sda->ops->read(sda, (int)UFS_BASE, raw_sb, sizeof(raw_sb)) !=
+                   (int)sizeof(raw_sb) ||
+               memcmp(&sb_img, raw_sb, sizeof(raw_sb)) != 0,
+           "step6: sda superblock differs from raw device");
+  uint32_t uoff = UFS_BASE + 123u;
+  panic_on(vfs->lseek(fd, (int)uoff, SEEK_SET) != (int)uoff,
+           "step6: sda lseek unaligned failed");
+  n = vfs->read(fd, l4_step6_buf, 64);
+  panic_on(n != 64, "step6: sda unaligned read failed");
+  uint8_t raw64[64];
+  panic_on(sda->ops->read(sda, (int)uoff, raw64, sizeof(raw64)) != 64 ||
+               memcmp(l4_step6_buf, raw64, 64) != 0,
+           "step6: sda unaligned read mismatch");
+  panic_on(vfs->lseek(fd, 0, SEEK_CUR) != (int)(uoff + 64),
+           "step6: sda SEEK_CUR mismatch");
+  panic_on(vfs->lseek(fd, 0, SEEK_END) != (int)disk_bytes,
+           "step6: sda SEEK_END mismatch");
+  panic_on(vfs->read(fd, l4_step6_buf, 1) != 0, "step6: sda read at EOF not 0");
+  uint32_t tail_off = disk_bytes - 16u;
+  panic_on(vfs->lseek(fd, (int)tail_off, SEEK_SET) != (int)tail_off,
+           "step6: sda lseek tail failed");
+  n = vfs->read(fd, l4_step6_buf, 64);
+  panic_on(n != 16, "step6: sda tail read not clamped");
+  panic_on(sda->ops->read(sda, (int)tail_off, raw64, 16) != 16 ||
+               memcmp(l4_step6_buf, raw64, 16) != 0,
+           "step6: sda tail content mismatch");
+  panic_on(vfs->read(fd, l4_step6_buf, 1) != 0, "step6: sda tail not at EOF");
+  panic_on(vfs->close(fd) != 0, "step6: close /dev/sda failed");
+
+  /* 9. sda：磁盘末尾 scratch 写后读回、越界裁剪、写 EOF 失败并恢复原数据 */
+  int swfd = vfs->open("/dev/sda", O_RDWR);
+  panic_on(swfd < 0, "step6: open /dev/sda rw failed");
+  uint32_t scratch_off = disk_bytes - 512u;
+  for (size_t i = 0; i < sizeof(l4_step6_pattern); i++)
+    l4_step6_pattern[i] = (uint8_t)((i * 29u + 7u) & 0xffu);
+  panic_on(vfs->lseek(swfd, (int)scratch_off, SEEK_SET) != (int)scratch_off,
+           "step6: sda lseek scratch failed");
+  n = vfs->read(swfd, l4_step6_orig, sizeof(l4_step6_orig));
+  panic_on(n != (int)sizeof(l4_step6_orig), "step6: save sda scratch failed");
+  panic_on(vfs->lseek(swfd, (int)scratch_off, SEEK_SET) != (int)scratch_off,
+           "step6: sda rewind scratch failed");
+  n = vfs->write(swfd, l4_step6_pattern, sizeof(l4_step6_pattern));
+  panic_on(n != (int)sizeof(l4_step6_pattern),
+           "step6: sda scratch write failed");
+  panic_on(
+      sda->ops->read(sda, (int)scratch_off, l4_step6_buf,
+                     sizeof(l4_step6_buf)) != (int)sizeof(l4_step6_buf) ||
+          memcmp(l4_step6_buf, l4_step6_pattern, sizeof(l4_step6_pattern)) != 0,
+      "step6: sda scratch raw readback mismatch");
+  panic_on(vfs->lseek(swfd, (int)scratch_off, SEEK_SET) != (int)scratch_off,
+           "step6: sda rewind scratch read failed");
+  memset(l4_step6_buf2, 0, sizeof(l4_step6_buf2));
+  n = vfs->read(swfd, l4_step6_buf2, sizeof(l4_step6_buf2));
+  panic_on(n != (int)sizeof(l4_step6_buf2) ||
+               memcmp(l4_step6_buf2, l4_step6_pattern,
+                      sizeof(l4_step6_pattern)) != 0,
+           "step6: sda scratch VFS readback mismatch");
+  uint32_t cross_off = disk_bytes - 256u;
+  panic_on(vfs->lseek(swfd, (int)cross_off, SEEK_SET) != (int)cross_off,
+           "step6: sda lseek cross-end failed");
+  n = vfs->write(swfd, l4_step6_pattern, sizeof(l4_step6_pattern));
+  panic_on(n != 256, "step6: sda write beyond end not clamped");
+  panic_on(sda->ops->read(sda, (int)cross_off, l4_step6_buf, 256) != 256 ||
+               memcmp(l4_step6_buf, l4_step6_pattern, 256) != 0,
+           "step6: sda clamped write mismatch");
+  panic_on(vfs->lseek(swfd, (int)disk_bytes, SEEK_SET) != (int)disk_bytes,
+           "step6: sda lseek EOF failed");
+  panic_on(vfs->write(swfd, l4_step6_pattern, 1) >= 0,
+           "step6: sda write at EOF accepted");
+  panic_on(vfs->lseek(swfd, (int)scratch_off, SEEK_SET) != (int)scratch_off,
+           "step6: sda rewind restore failed");
+  n = vfs->write(swfd, l4_step6_orig, sizeof(l4_step6_orig));
+  panic_on(n != (int)sizeof(l4_step6_orig),
+           "step6: restore sda scratch failed");
+  panic_on(sda->ops->read(sda, (int)scratch_off, l4_step6_buf,
+                          sizeof(l4_step6_buf)) != (int)sizeof(l4_step6_buf) ||
+               memcmp(l4_step6_buf, l4_step6_orig, sizeof(l4_step6_orig)) != 0,
+           "step6: sda scratch restore mismatch");
+  panic_on(vfs->close(swfd) != 0, "step6: close /dev/sda rw failed");
+
+  printf("[step6] PASS: devfs dir/zero/null/random/sda/lseek/readonly\n");
+  for (;;)
+    yield();
+}
+
+static void l4_step6_init(void) {
+  panic_on(kmt->create(&l4_step6_main_task, "step6-main", l4_step6_main_worker,
+                       NULL) != 0,
+           "step6: create main task failed");
+}
+
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
 
 // ---------------------------------------------------------------------------
@@ -1007,6 +1492,771 @@ static void step6_run(void) {
     yield();
     step6_emit('0');
   }
+}
+
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 7)
+
+// ---------------------------------------------------------------------------
+// L4 步骤 7 验收：信号量互斥锁 / 可串行化 / 官方 workload / traverse
+//
+// 用官方 vfs-workload.inc 建树并按手册 traverse("") 递归遍历；随后 8 个线程
+// 在 smp=1/2/4 下并发执行私有/共享目录的 create/write/link/unlink 与错误
+// 路径，验证结果可串行化（共享记录无撕裂）、无死锁/饥饿、锁不泄漏。
+// ---------------------------------------------------------------------------
+#define STEP7_NWORKERS 8
+#define STEP7_ROUNDS 5
+#define STEP7_REC_SIZE 128
+#define STEP7_WORKLOAD_DIRS 21  // 根 + workload 创建的 20 个子目录
+#define STEP7_WORKLOAD_FILES 58 // workload 创建的 58 个空文件
+
+static task_t l4_step7_main_task;
+static task_t l4_step7_worker_tasks[STEP7_NWORKERS];
+static int l4_step7_rounds_done[STEP7_NWORKERS];
+static volatile int l4_step7_all_done;
+static int l4_step7_dirs;
+static int l4_step7_files;
+static int l4_step7_all_dirs;
+static int l4_step7_all_files;
+
+static sem_t l4_step7_ctx_sem;
+static task_t l4_step7_ctx_task;
+static volatile int l4_step7_ctx_ready;
+
+/* 递归校验官方 workload 的 ufs 目录树（根目录跳过 proc/dev 挂载点）。 */
+static void l4_step7_verify_wl_tree(const char *path) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step7: verify open failed");
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 ||
+               (st.type != T_DIR && st.type != T_FILE),
+           "step7: verify fstat failed");
+  if (st.type == T_DIR) {
+    panic_on(st.size % UFS_DIRENT_SIZE != 0,
+             "step7: verify dir size not aligned");
+    l4_step7_dirs++;
+    char *buf = pmm->alloc(1024);
+    panic_on(!buf, "step7: verify alloc failed");
+    int nread;
+    while ((nread = vfs->read(fd, buf, 1024)) > 0) {
+      for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+           off += UFS_DIRENT_SIZE) {
+        const struct ufs_dirent *de =
+            (const struct ufs_dirent *)(buf + off);
+        if (de->name[0] == '.')
+          continue;
+        if (strcmp(path, "/") == 0 &&
+            (strcmp(de->name, "proc") == 0 || strcmp(de->name, "dev") == 0))
+          continue;
+        char child[256];
+        int n = snprintf(child, sizeof(child), "%s/%s",
+                         strcmp(path, "/") == 0 ? "" : path, de->name);
+        panic_on(n <= 0 || n >= (int)sizeof(child),
+                 "step7: verify path too long");
+        l4_step7_verify_wl_tree(child);
+      }
+    }
+    panic_on(nread < 0, "step7: verify dir read failed");
+    pmm->free(buf);
+  } else {
+    l4_step7_files++;
+    panic_on(st.size != 0, "step7: workload file should be empty");
+  }
+  panic_on(vfs->close(fd) != 0, "step7: verify close failed");
+}
+
+/* 手册 traverse("") 的等价实现：递归遍历整个目录树（含 /proc 与 /dev）。 */
+static void l4_step7_traverse_all(const char *path) {
+  int fd = vfs->open(path, O_RDONLY);
+  if (fd < 0)
+    return; // /proc 动态目录项可能在线程退出后消失
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0, "step7: traverse fstat failed");
+  if (st.type == T_DIR) {
+    l4_step7_all_dirs++;
+    char *buf = pmm->alloc(1024);
+    panic_on(!buf, "step7: traverse alloc failed");
+    int nread;
+    while ((nread = vfs->read(fd, buf, 1024)) > 0) {
+      for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+           off += UFS_DIRENT_SIZE) {
+        const struct ufs_dirent *de =
+            (const struct ufs_dirent *)(buf + off);
+        if (de->name[0] == '.')
+          continue;
+        char child[256];
+        int n = snprintf(child, sizeof(child), "%s/%s",
+                         strcmp(path, "/") == 0 ? "" : path, de->name);
+        panic_on(n <= 0 || n >= (int)sizeof(child),
+                 "step7: traverse path too long");
+        l4_step7_traverse_all(child);
+      }
+    }
+    panic_on(nread < 0, "step7: traverse read failed");
+    pmm->free(buf);
+  } else if (st.type == T_FILE) {
+    l4_step7_all_files++;
+  } else {
+    panic("step7: invalid fstat type during traverse");
+  }
+  panic_on(vfs->close(fd) != 0, "step7: traverse close failed");
+}
+
+static void l4_step7_check_file_exists(const char *path) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step7: expected file missing");
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE || st.id == 0,
+           "step7: expected file fstat mismatch");
+  panic_on(vfs->close(fd) != 0, "step7: close expected file failed");
+}
+
+static uint8_t l4_step7_record_byte(int id, int r, int j) {
+  if (j == 0)
+    return (uint8_t)id;
+  if (j == 1)
+    return (uint8_t)r;
+  return (uint8_t)((id * 53 + r * 17 + j * 3 + 5) & 0xff);
+}
+
+static void l4_step7_worker(void *arg) {
+  int id = (int)(uintptr_t)arg;
+  panic_on(id < 0 || id >= STEP7_NWORKERS, "step7: invalid worker id");
+
+  char dir[48], fpath[80], lpath[80], spath[96];
+  panic_on(snprintf(dir, sizeof(dir), "/hard/p%d", id) <= 0,
+           "step7: format dir failed");
+  panic_on(vfs->mkdir(dir) != 0, "step7: concurrent mkdir failed");
+  panic_on(snprintf(fpath, sizeof(fpath), "%s/f", dir) <= 0,
+           "step7: format fpath failed");
+  panic_on(snprintf(lpath, sizeof(lpath), "%s/l", dir) <= 0,
+           "step7: format lpath failed");
+
+  for (int r = 0; r < STEP7_ROUNDS; r++) {
+    uint8_t data[64], back[64];
+    for (int i = 0; i < (int)sizeof(data); i++)
+      data[i] = (uint8_t)((id * 37 + r * 11 + i * 5 + 1) & 0xff);
+
+    /* 私有目录：create/write/read/lseek/fstat/link/unlink 全流程 */
+    int fd = vfs->open(fpath, O_CREAT | O_RDWR);
+    panic_on(fd < 0, "step7: private create failed");
+    panic_on(vfs->write(fd, data, sizeof(data)) != (int)sizeof(data),
+             "step7: private write failed");
+    panic_on(vfs->lseek(fd, 0, SEEK_SET) != 0, "step7: private seek failed");
+    memset(back, 0, sizeof(back));
+    panic_on(vfs->read(fd, back, sizeof(back)) != (int)sizeof(back) ||
+                 memcmp(back, data, sizeof(data)) != 0,
+             "step7: private readback mismatch");
+    struct ufs_stat st;
+    panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE ||
+                 st.size != sizeof(data),
+             "step7: private fstat mismatch");
+    panic_on(vfs->close(fd) != 0, "step7: private close failed");
+
+    panic_on(vfs->link(fpath, lpath) != 0, "step7: private link failed");
+    int lfd = vfs->open(lpath, O_RDONLY);
+    panic_on(lfd < 0, "step7: open link failed");
+    struct ufs_stat st2;
+    panic_on(vfs->fstat(lfd, &st2) != 0 || st2.type != T_FILE ||
+                 st2.id != st.id || st2.size != sizeof(data),
+             "step7: link fstat mismatch");
+    panic_on(vfs->unlink(fpath) != 0, "step7: unlink original failed");
+    panic_on(vfs->open(fpath, O_RDONLY) >= 0,
+             "step7: unlinked original reappeared");
+    memset(back, 0, sizeof(back));
+    panic_on(vfs->read(lfd, back, sizeof(back)) != (int)sizeof(back) ||
+                 memcmp(back, data, sizeof(data)) != 0,
+             "step7: read through link failed");
+    panic_on(vfs->close(lfd) != 0, "step7: close link failed");
+    panic_on(vfs->unlink(lpath) != 0, "step7: unlink link failed");
+
+    /* 共享目录：并发创建/写入/回读/删除各自唯一文件 */
+    panic_on(snprintf(spath, sizeof(spath), "/hard/shared/s%d_%d", id, r) <= 0,
+             "step7: format spath failed");
+    int sfd = vfs->open(spath, O_CREAT | O_RDWR);
+    panic_on(sfd < 0, "step7: shared create failed");
+    panic_on(vfs->write(sfd, data, sizeof(data)) != (int)sizeof(data),
+             "step7: shared write failed");
+    panic_on(vfs->lseek(sfd, 0, SEEK_SET) != 0, "step7: shared seek failed");
+    memset(back, 0, sizeof(back));
+    panic_on(vfs->read(sfd, back, sizeof(back)) != (int)sizeof(back) ||
+                 memcmp(back, data, sizeof(data)) != 0,
+             "step7: shared readback mismatch");
+    panic_on(vfs->close(sfd) != 0, "step7: shared close failed");
+    panic_on(vfs->unlink(spath) != 0, "step7: shared unlink failed");
+
+    /* 共享记录：每次 128 字节整块覆盖写，最终必须是某次完整写入 */
+    int rfd = vfs->open("/hard/shared/record", O_RDWR);
+    panic_on(rfd < 0, "step7: open shared record failed");
+    uint8_t rec[STEP7_REC_SIZE];
+    for (int j = 0; j < STEP7_REC_SIZE; j++)
+      rec[j] = l4_step7_record_byte(id, r, j);
+    panic_on(vfs->write(rfd, rec, sizeof(rec)) != (int)sizeof(rec),
+             "step7: shared record write failed");
+    panic_on(vfs->fstat(rfd, &st) != 0 || st.type != T_FILE ||
+                 st.size != STEP7_REC_SIZE,
+             "step7: shared record fstat mismatch");
+    panic_on(vfs->close(rfd) != 0, "step7: shared record close failed");
+
+    /* 并发错误路径：失败返回后 VFS 锁不得泄漏 */
+    panic_on(vfs->open("/hard/no-such-dir/x", O_RDONLY) >= 0,
+             "step7: bad open accepted");
+    panic_on(vfs->open(dir, O_WRONLY) >= 0,
+             "step7: write-open directory accepted");
+    panic_on(vfs->mkdir(dir) >= 0, "step7: duplicate mkdir accepted");
+    panic_on(vfs->unlink("/hard/no-such-file") >= 0,
+             "step7: missing unlink accepted");
+    panic_on(vfs->link("/hard/no-such-file", "/hard/x") >= 0,
+             "step7: missing link accepted");
+    panic_on(vfs->chdir(dir) != 0, "step7: worker chdir dir failed");
+    panic_on(vfs->chdir("..") != 0, "step7: worker chdir .. failed");
+
+    __atomic_add_fetch(&l4_step7_rounds_done[id], 1, __ATOMIC_RELEASE);
+    yield();
+  }
+  __atomic_add_fetch(&l4_step7_all_done, 1, __ATOMIC_RELEASE);
+  for (;;)
+    yield();
+}
+
+/* 验证 kmt_teardown 回收 vfs_ctx：调用几个 VFS API 后阻塞在信号量上。 */
+static void l4_step7_ctx_worker(void *arg) {
+  (void)arg;
+  panic_on(vfs->chdir("/hard") != 0, "step7: ctx worker chdir failed");
+  int fd = vfs->open("/hard/shared/record", O_RDONLY);
+  panic_on(fd < 0, "step7: ctx worker open failed");
+  __atomic_store_n(&l4_step7_ctx_ready, 1, __ATOMIC_RELEASE);
+  kmt->sem_wait(&l4_step7_ctx_sem);
+  for (;;)
+    yield();
+}
+
+static void l4_step7_main_worker(void *arg) {
+  (void)arg;
+  panic_on(vfs->chdir("/") != 0, "step7: chdir / failed");
+
+  /* 1. 官方 vfs-workload.inc */
+  {
+#include "vfs-workload.inc"
+  }
+
+  /* 2. 校验 workload 目录树并执行手册 traverse("") */
+  l4_step7_dirs = l4_step7_files = 0;
+  l4_step7_verify_wl_tree("/");
+  panic_on(l4_step7_dirs != STEP7_WORKLOAD_DIRS ||
+               l4_step7_files != STEP7_WORKLOAD_FILES,
+           "step7: workload tree count mismatch");
+  l4_step7_check_file_exists("/b-3.txt");
+  l4_step7_check_file_exists("/b3.txt");
+  l4_step7_check_file_exists("/c-1.txt");
+  l4_step7_check_file_exists("/c2.txt");
+  l4_step7_check_file_exists("/etw1ld63cgzmq/d9afza5vpuemop/b3.txt");
+  l4_step7_check_file_exists("/jw3f4nsa23antht8/fp2x7dy0a0u2nx/c-2.txt");
+
+  l4_step7_all_dirs = l4_step7_all_files = 0;
+  l4_step7_traverse_all("/");
+  panic_on(l4_step7_all_dirs < STEP7_WORKLOAD_DIRS ||
+               l4_step7_all_files < STEP7_WORKLOAD_FILES,
+           "step7: traverse saw too few objects");
+
+  /* 3. 并发 hard test */
+  panic_on(vfs->chdir("/") != 0, "step7: chdir / before hard failed");
+  panic_on(vfs->mkdir("/hard") != 0, "step7: mkdir /hard failed");
+  panic_on(vfs->mkdir("/hard/shared") != 0, "step7: mkdir /hard/shared failed");
+  int rfd = vfs->open("/hard/shared/record", O_CREAT | O_RDWR);
+  panic_on(rfd < 0, "step7: create shared record failed");
+  uint8_t init_rec[STEP7_REC_SIZE];
+  memset(init_rec, 0xEE, sizeof(init_rec));
+  panic_on(vfs->write(rfd, init_rec, sizeof(init_rec)) !=
+               (int)sizeof(init_rec),
+           "step7: init shared record write failed");
+  panic_on(vfs->close(rfd) != 0, "step7: init shared record close failed");
+
+  l4_step7_all_done = 0;
+  for (int i = 0; i < STEP7_NWORKERS; i++) {
+    l4_step7_rounds_done[i] = 0;
+    panic_on(kmt->create(&l4_step7_worker_tasks[i], "step7-w",
+                         l4_step7_worker, (void *)(uintptr_t)i) != 0,
+             "step7: create worker failed");
+  }
+  while (__atomic_load_n(&l4_step7_all_done, __ATOMIC_ACQUIRE) <
+         STEP7_NWORKERS)
+    yield();
+  for (int i = 0; i < STEP7_NWORKERS; i++)
+    panic_on(__atomic_load_n(&l4_step7_rounds_done[i], __ATOMIC_ACQUIRE) !=
+                 STEP7_ROUNDS,
+             "step7: worker did not finish all rounds");
+
+  /* 4. 校验共享记录是某次完整写入（可串行化、无撕裂） */
+  rfd = vfs->open("/hard/shared/record", O_RDONLY);
+  panic_on(rfd < 0, "step7: reopen shared record failed");
+  uint8_t got[STEP7_REC_SIZE];
+  panic_on(vfs->read(rfd, got, sizeof(got)) != (int)sizeof(got),
+           "step7: read shared record failed");
+  panic_on(vfs->read(rfd, got, 1) != 0, "step7: shared record not at EOF");
+  panic_on(vfs->close(rfd) != 0, "step7: close shared record failed");
+  bool matched = false;
+  for (int id = 0; id < STEP7_NWORKERS && !matched; id++) {
+    for (int r = 0; r < STEP7_ROUNDS && !matched; r++) {
+      uint8_t want[STEP7_REC_SIZE];
+      for (int j = 0; j < STEP7_REC_SIZE; j++)
+        want[j] = l4_step7_record_byte(id, r, j);
+      if (memcmp(got, want, sizeof(got)) == 0)
+        matched = true;
+    }
+  }
+  panic_on(!matched, "step7: shared record torn or invalid");
+
+  /* 5. 错误路径串行压力：锁没有泄漏时后续操作必须成功 */
+  for (int i = 0; i < 64; i++) {
+    panic_on(vfs->open("/no-such-path", O_RDONLY) >= 0,
+             "step7: bad open accepted");
+    panic_on(vfs->mkdir("/hard") >= 0, "step7: duplicate mkdir accepted");
+    panic_on(vfs->unlink("/no-such-file") >= 0,
+             "step7: bad unlink accepted");
+  }
+  int fd = vfs->open("/", O_RDONLY);
+  panic_on(fd < 0, "step7: lock leaked after errors");
+  panic_on(vfs->close(fd) != 0, "step7: close probe failed");
+
+  /* 6. smp=1 下验证 kmt_teardown 回收 vfs_ctx（fd/cwd 引用） */
+  if (cpu_count() == 1) {
+    l4_step7_ctx_ready = 0;
+    kmt->sem_init(&l4_step7_ctx_sem, "step7 ctx", 0);
+    panic_on(kmt->create(&l4_step7_ctx_task, "step7-ctx",
+                         l4_step7_ctx_worker, NULL) != 0,
+             "step7: create ctx worker failed");
+    while (__atomic_load_n(&l4_step7_ctx_ready, __ATOMIC_ACQUIRE) == 0)
+      yield();
+    bool was = ienabled();
+    for (;;) {
+      yield();
+      iset(false);
+      if (l4_step7_ctx_task.state == TASK_BLOCKED &&
+          l4_step7_ctx_task.in_waitq && !l4_step7_ctx_task.on_cpu)
+        break;
+      iset(true);
+    }
+    kmt->sem_signal(&l4_step7_ctx_sem);
+    kmt->teardown(&l4_step7_ctx_task);
+    iset(was);
+    fd = vfs->open("/", O_RDONLY);
+    panic_on(fd < 0, "step7: vfs unusable after teardown cleanup");
+    panic_on(vfs->close(fd) != 0, "step7: close after cleanup failed");
+  }
+
+  printf("[step7] PASS: workload(%d dirs/%d files)/traverse/hard/"
+         "%d workers x %d rounds/errors/cleanup\n",
+         l4_step7_dirs, l4_step7_files, STEP7_NWORKERS, STEP7_ROUNDS);
+  for (;;)
+    yield();
+}
+
+static void l4_step7_init(void) {
+  panic_on(kmt->create(&l4_step7_main_task, "step7-main",
+                       l4_step7_main_worker, NULL) != 0,
+           "step7: create main task failed");
+}
+
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 8)
+
+// ---------------------------------------------------------------------------
+// L4 步骤 8 验收：端到端（workload + easy API + procfs/devfs）+ 重启持久化
+//
+// 同一镜像启动两次：
+//   - 首次启动（/l4e/marker 不存在）：执行官方 workload、easy API 写入并
+//     等待 >=1000ms，打印 [step8] PASS；
+//   - 同镜像重启（不重新 mkfs）：检测到 /l4e/marker，校验 workload 目录树与
+//     全部文件内容，打印 [step8] PERSIST PASS。
+// ---------------------------------------------------------------------------
+#define STEP8_NWORKLOAD_DIRS 21
+#define STEP8_NWORKLOAD_FILES 58
+#define STEP8_BIG_BLOCKS (UFS_NDIRECT + 1u)
+#define STEP8_BIG_SIZE ((uint32_t)STEP8_BIG_BLOCKS * UFS_BLOCK_SIZE + 37u)
+
+static task_t l4_step8_main_task;
+static uint8_t l4_step8_big[STEP8_BIG_SIZE];
+static uint8_t l4_step8_chunk[256];
+static char l4_step8_dirbuf[1024];
+static int l4_step8_dirs;
+static int l4_step8_files;
+
+static const char l4_step8_marker[] = "l4e-step8\n";
+static const char l4_step8_hello[] = "hello vfs persistence\n";
+static const char l4_step8_nested[] = "nested\n";
+static const char l4_step8_link[] = "hardlink-data";
+
+static uint8_t l4_step8_big_byte(uint32_t i) {
+  return (uint8_t)((i * 29u + 7u) & 0xffu);
+}
+
+static void l4_step8_delay_ms(uint32_t ms) {
+  uint64_t until = io_read(AM_TIMER_UPTIME).us + (uint64_t)ms * 1000u;
+  while (io_read(AM_TIMER_UPTIME).us < until)
+    yield();
+}
+
+static bool l4_step8_has_dirent(const char *buf, int nread, const char *name) {
+  size_t len = strlen(name);
+  for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+       off += UFS_DIRENT_SIZE) {
+    const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
+    if (memcmp(de->name, name, len) == 0 && de->name[len] == '\0')
+      return true;
+  }
+  return false;
+}
+
+/* 递归校验 workload 目录树；根目录跳过 proc/dev/l4e。 */
+static void l4_step8_verify_wl_tree(const char *path) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step8: tree open failed");
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.id == 0 ||
+               (st.type != T_DIR && st.type != T_FILE),
+           "step8: tree fstat failed");
+  if (st.type == T_DIR) {
+    panic_on(st.size % UFS_DIRENT_SIZE != 0, "step8: dir size not aligned");
+    l4_step8_dirs++;
+    char *buf = pmm->alloc(1024);
+    panic_on(!buf, "step8: tree alloc failed");
+    int nread;
+    while ((nread = vfs->read(fd, buf, 1024)) > 0) {
+      for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
+           off += UFS_DIRENT_SIZE) {
+        const struct ufs_dirent *de =
+            (const struct ufs_dirent *)(buf + off);
+        if (de->name[0] == '.')
+          continue;
+        if (strcmp(path, "/") == 0 &&
+            (strcmp(de->name, "proc") == 0 || strcmp(de->name, "dev") == 0 ||
+             strcmp(de->name, "l4e") == 0))
+          continue;
+        char child[256];
+        int n = snprintf(child, sizeof(child), "%s/%s",
+                         strcmp(path, "/") == 0 ? "" : path, de->name);
+        panic_on(n <= 0 || n >= (int)sizeof(child),
+                 "step8: tree path too long");
+        l4_step8_verify_wl_tree(child);
+      }
+    }
+    panic_on(nread < 0, "step8: tree read failed");
+    pmm->free(buf);
+  } else {
+    l4_step8_files++;
+    panic_on(st.size != 0, "step8: workload file not empty");
+  }
+  panic_on(vfs->close(fd) != 0, "step8: tree close failed");
+}
+
+static void l4_step8_check_workload_tree(void) {
+  l4_step8_dirs = l4_step8_files = 0;
+  l4_step8_verify_wl_tree("/");
+  panic_on(l4_step8_dirs != STEP8_NWORKLOAD_DIRS ||
+               l4_step8_files != STEP8_NWORKLOAD_FILES,
+           "step8: workload tree count mismatch");
+}
+
+static void l4_step8_check_file0(const char *path) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, "step8: expected workload file missing");
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE || st.id == 0 ||
+               st.size != 0,
+           "step8: workload file fstat mismatch");
+  panic_on(vfs->close(fd) != 0, "step8: close workload file failed");
+}
+
+static void l4_step8_check_text(const char *path, const char *text,
+                                uint32_t len, const char *msg) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, msg);
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE || st.id == 0 ||
+               st.size != len,
+           msg);
+  char buf[64];
+  panic_on(len > sizeof(buf), msg);
+  memset(buf, 0, sizeof(buf));
+  panic_on(vfs->read(fd, buf, sizeof(buf)) != (int)len ||
+               memcmp(buf, text, len) != 0,
+           msg);
+  panic_on(vfs->read(fd, buf, 1) != 0, msg);
+  panic_on(vfs->lseek(fd, 0, SEEK_END) != (int)len, msg);
+  panic_on(vfs->close(fd) != 0, msg);
+}
+
+static void l4_step8_verify_big(const char *path, const char *msg) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, msg);
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE || st.id == 0 ||
+               st.size != STEP8_BIG_SIZE,
+           msg);
+  uint32_t off = 0;
+  while (off < STEP8_BIG_SIZE) {
+    uint32_t n = STEP8_BIG_SIZE - off;
+    if (n > sizeof(l4_step8_chunk))
+      n = sizeof(l4_step8_chunk);
+    panic_on(vfs->read(fd, l4_step8_chunk, (int)n) != (int)n, msg);
+    for (uint32_t i = 0; i < n; i++)
+      panic_on(l4_step8_chunk[i] != l4_step8_big_byte(off + i), msg);
+    off += n;
+  }
+  panic_on(vfs->read(fd, l4_step8_chunk, 1) != 0, msg);
+  panic_on(vfs->lseek(fd, 0, SEEK_END) != (int)STEP8_BIG_SIZE, msg);
+  panic_on(vfs->close(fd) != 0, msg);
+}
+
+static void l4_step8_check_dir(const char *path, const char *const *names,
+                               int count, const char *msg) {
+  int fd = vfs->open(path, O_RDONLY);
+  panic_on(fd < 0, msg);
+  struct ufs_stat st;
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_DIR || st.id == 0 ||
+               st.size % UFS_DIRENT_SIZE != 0,
+           msg);
+  int nread = vfs->read(fd, l4_step8_dirbuf, sizeof(l4_step8_dirbuf));
+  panic_on(nread < 0 || nread % UFS_DIRENT_SIZE != 0, msg);
+  for (int i = 0; i < count; i++)
+    panic_on(!l4_step8_has_dirent(l4_step8_dirbuf, nread, names[i]), msg);
+  panic_on(vfs->close(fd) != 0, msg);
+}
+
+static void l4_step8_check_procf_dev(void) {
+  int pfd = vfs->open("/proc/cpuinfo", O_RDONLY);
+  panic_on(pfd < 0, "step8: open /proc/cpuinfo failed");
+  char info[64];
+  panic_on(vfs->read(pfd, info, sizeof(info)) <= 0,
+           "step8: read /proc/cpuinfo failed");
+  panic_on(vfs->close(pfd) != 0, "step8: close /proc/cpuinfo failed");
+
+  int nfd = vfs->open("/dev/null", O_RDWR);
+  panic_on(nfd < 0, "step8: open /dev/null failed");
+  panic_on(vfs->write(nfd, "abc", 3) != 3, "step8: write /dev/null failed");
+  panic_on(vfs->read(nfd, info, 1) != 0, "step8: read /dev/null not EOF");
+  panic_on(vfs->close(nfd) != 0, "step8: close /dev/null failed");
+}
+
+static void l4_step8_main_worker(void *arg) {
+  (void)arg;
+  struct ufs_stat st;
+
+  /* ---- 阶段 2：同一镜像重启后的持久化验收 ---- */
+  int probe = vfs->open("/l4e/marker", O_RDONLY);
+  if (probe >= 0) {
+    panic_on(vfs->close(probe) != 0, "step8: close marker probe failed");
+
+    l4_step8_check_workload_tree();
+    l4_step8_check_file0("/b-3.txt");
+    l4_step8_check_file0("/b3.txt");
+    l4_step8_check_file0("/c-1.txt");
+    l4_step8_check_file0("/c2.txt");
+    l4_step8_check_file0("/etw1ld63cgzmq/d9afza5vpuemop/b3.txt");
+    l4_step8_check_file0("/jw3f4nsa23antht8/fp2x7dy0a0u2nx/c-2.txt");
+
+    l4_step8_check_text("/l4e/marker", l4_step8_marker,
+                        (uint32_t)(sizeof(l4_step8_marker) - 1),
+                        "step8: persisted marker mismatch");
+    l4_step8_check_text("/l4e/hello.txt", l4_step8_hello,
+                        (uint32_t)(sizeof(l4_step8_hello) - 1),
+                        "step8: persisted hello mismatch");
+    l4_step8_check_text("/l4e/hardlink", l4_step8_hello,
+                        (uint32_t)(sizeof(l4_step8_hello) - 1),
+                        "step8: persisted hardlink mismatch");
+    l4_step8_check_text("/l4e/sub/relative.txt", l4_step8_nested,
+                        (uint32_t)(sizeof(l4_step8_nested) - 1),
+                        "step8: persisted nested mismatch");
+    l4_step8_check_text("/l4e/h2", l4_step8_link,
+                        (uint32_t)(sizeof(l4_step8_link) - 1),
+                        "step8: persisted h2 mismatch");
+    panic_on(vfs->open("/l4e/h1", O_RDONLY) >= 0,
+             "step8: persisted unlinked h1 reappeared");
+    panic_on(vfs->open("/l4e/gone", O_RDONLY) >= 0,
+             "step8: persisted unlinked gone reappeared");
+
+    int hfd = vfs->open("/l4e/hello.txt", O_RDONLY);
+    int lfd = vfs->open("/l4e/hardlink", O_RDONLY);
+    panic_on(hfd < 0 || lfd < 0, "step8: open persisted hardlink failed");
+    struct ufs_stat hst, lst;
+    panic_on(vfs->fstat(hfd, &hst) != 0 || vfs->fstat(lfd, &lst) != 0 ||
+                 hst.id != lst.id || hst.size != lst.size ||
+                 hst.type != T_FILE || lst.type != T_FILE,
+             "step8: persisted hardlink fstat mismatch");
+    panic_on(vfs->close(hfd) != 0 || vfs->close(lfd) != 0,
+             "step8: close persisted hardlink failed");
+
+    l4_step8_verify_big("/l4e/big.bin", "step8: persisted big.bin mismatch");
+    static const char *const l4e_names[] = {
+        ".", "..", "marker", "hello.txt", "hardlink",
+        "h2", "big.bin", "sub"};
+    l4_step8_check_dir("/l4e", l4e_names, LENGTH(l4e_names),
+                       "step8: persisted /l4e entries mismatch");
+    static const char *const sub_names[] = {".", "..", "relative.txt"};
+    l4_step8_check_dir("/l4e/sub", sub_names, LENGTH(sub_names),
+                       "step8: persisted /l4e/sub entries mismatch");
+    l4_step8_check_procf_dev();
+
+    printf("[step8] PERSIST PASS: rebooted same image, workload + files intact\n");
+    for (;;)
+      yield();
+  }
+
+  /* ---- 阶段 1：端到端功能 + 写持久数据 ---- */
+  panic_on(vfs->chdir("/") != 0, "step8: chdir / failed");
+  {
+#include "vfs-workload.inc"
+  }
+  l4_step8_check_workload_tree();
+
+  panic_on(vfs->mkdir("/l4e") != 0, "step8: mkdir /l4e failed");
+  panic_on(vfs->mkdir("/l4e/sub") != 0, "step8: mkdir /l4e/sub failed");
+  panic_on(vfs->mkdir("/l4e") >= 0, "step8: duplicate mkdir accepted");
+
+  int fd = vfs->open("/l4e/marker", O_CREAT | O_RDWR);
+  panic_on(fd < 0, "step8: create marker failed");
+  panic_on(vfs->write(fd, (void *)l4_step8_marker,
+                      sizeof(l4_step8_marker) - 1) !=
+               (int)(sizeof(l4_step8_marker) - 1),
+           "step8: write marker failed");
+  panic_on(vfs->close(fd) != 0, "step8: close marker failed");
+
+  /* hello + dup 共享 offset / close 独立性 */
+  int hfd = vfs->open("/l4e/hello.txt", O_CREAT | O_RDWR);
+  panic_on(hfd < 0, "step8: create hello failed");
+  panic_on(vfs->write(hfd, (void *)l4_step8_hello,
+                      sizeof(l4_step8_hello) - 1) !=
+               (int)(sizeof(l4_step8_hello) - 1),
+           "step8: write hello failed");
+  panic_on(vfs->lseek(hfd, 0, SEEK_SET) != 0, "step8: hello seek failed");
+  int dupfd = vfs->dup(hfd);
+  panic_on(dupfd < 0, "step8: dup failed");
+  char textbuf[32];
+  memset(textbuf, 0, sizeof(textbuf));
+  panic_on(vfs->read(hfd, textbuf, 5) != 5 ||
+               memcmp(textbuf, "hello", 5) != 0,
+           "step8: dup read #1 mismatch");
+  memset(textbuf, 0, sizeof(textbuf));
+  panic_on(vfs->read(dupfd, textbuf, 4) != 4 ||
+               memcmp(textbuf, " vfs", 4) != 0,
+           "step8: dup shared offset mismatch");
+  panic_on(vfs->close(hfd) != 0, "step8: close hello failed");
+  memset(textbuf, 0, sizeof(textbuf));
+  panic_on(vfs->read(dupfd, textbuf, 7) != 7 ||
+               memcmp(textbuf, " persis", 7) != 0,
+           "step8: dup independent close mismatch");
+  panic_on(vfs->close(dupfd) != 0, "step8: close dup failed");
+
+  /* 硬链接：h1 -> h2 后 unlink h1，h2 仍保留内容 */
+  int lfd = vfs->open("/l4e/h1", O_CREAT | O_RDWR);
+  panic_on(lfd < 0, "step8: create h1 failed");
+  panic_on(vfs->write(lfd, (void *)l4_step8_link,
+                      sizeof(l4_step8_link) - 1) !=
+               (int)(sizeof(l4_step8_link) - 1),
+           "step8: write h1 failed");
+  panic_on(vfs->close(lfd) != 0, "step8: close h1 failed");
+  panic_on(vfs->link("/l4e/h1", "/l4e/h2") != 0, "step8: link h1->h2 failed");
+  panic_on(vfs->link("/l4e/hello.txt", "/l4e/hardlink") != 0,
+           "step8: link hello->hardlink failed");
+  int a = vfs->open("/l4e/h1", O_RDONLY);
+  int b = vfs->open("/l4e/h2", O_RDONLY);
+  panic_on(a < 0 || b < 0, "step8: open hardlinks failed");
+  struct ufs_stat ast, bst;
+  panic_on(vfs->fstat(a, &ast) != 0 || vfs->fstat(b, &bst) != 0 ||
+               ast.id != bst.id || ast.size != sizeof(l4_step8_link) - 1,
+           "step8: hardlink fstat mismatch");
+  panic_on(vfs->unlink("/l4e/h1") != 0, "step8: unlink h1 failed");
+  panic_on(vfs->open("/l4e/h1", O_RDONLY) >= 0,
+           "step8: unlinked h1 still accessible");
+  memset(textbuf, 0, sizeof(textbuf));
+  panic_on(vfs->read(b, textbuf, sizeof(l4_step8_link) - 1) !=
+                   (int)(sizeof(l4_step8_link) - 1) ||
+               memcmp(textbuf, l4_step8_link, sizeof(l4_step8_link) - 1) != 0,
+           "step8: h2 read after unlink mismatch");
+  panic_on(vfs->close(a) != 0 || vfs->close(b) != 0,
+           "step8: close hardlinks failed");
+
+  /* unlink 后不可再访问 */
+  fd = vfs->open("/l4e/gone", O_CREAT | O_RDWR);
+  panic_on(fd < 0, "step8: create gone failed");
+  panic_on(vfs->write(fd, "x", 1) != 1, "step8: write gone failed");
+  panic_on(vfs->close(fd) != 0, "step8: close gone failed");
+  panic_on(vfs->unlink("/l4e/gone") != 0, "step8: unlink gone failed");
+  panic_on(vfs->open("/l4e/gone", O_RDONLY) >= 0,
+           "step8: unlinked gone still accessible");
+
+  /* 相对路径 + chdir("..") */
+  panic_on(vfs->chdir("/l4e") != 0, "step8: chdir /l4e failed");
+  panic_on(vfs->chdir("sub") != 0, "step8: chdir sub failed");
+  fd = vfs->open("relative.txt", O_CREAT | O_RDWR);
+  panic_on(fd < 0, "step8: relative create failed");
+  panic_on(vfs->write(fd, (void *)l4_step8_nested,
+                      sizeof(l4_step8_nested) - 1) !=
+               (int)(sizeof(l4_step8_nested) - 1),
+           "step8: relative write failed");
+  panic_on(vfs->close(fd) != 0, "step8: relative close failed");
+  panic_on(vfs->chdir("..") != 0, "step8: chdir .. #1 failed");
+  panic_on(vfs->chdir("..") != 0, "step8: chdir .. #2 failed");
+
+  /* 多块 + 一级间接块文件 */
+  for (uint32_t i = 0; i < STEP8_BIG_SIZE; i++)
+    l4_step8_big[i] = l4_step8_big_byte(i);
+  fd = vfs->open("/l4e/big.bin", O_CREAT | O_RDWR);
+  panic_on(fd < 0, "step8: create big.bin failed");
+  panic_on(vfs->write(fd, l4_step8_big, STEP8_BIG_SIZE) !=
+               (int)STEP8_BIG_SIZE,
+           "step8: write big.bin failed");
+  panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE ||
+               st.size != STEP8_BIG_SIZE,
+           "step8: big.bin fstat mismatch");
+  panic_on(vfs->close(fd) != 0, "step8: close big.bin failed");
+  l4_step8_verify_big("/l4e/big.bin", "step8: big.bin readback mismatch");
+
+  /* 目录枚举与非法操作 */
+  static const char *const l4e_names[] = {
+      ".", "..", "marker", "hello.txt", "hardlink",
+      "h2", "big.bin", "sub"};
+  l4_step8_check_dir("/l4e", l4e_names, LENGTH(l4e_names),
+                     "step8: /l4e entries mismatch");
+  static const char *const sub_names[] = {".", "..", "relative.txt"};
+  l4_step8_check_dir("/l4e/sub", sub_names, LENGTH(sub_names),
+                     "step8: /l4e/sub entries mismatch");
+  panic_on(vfs->open("/l4e/marker", O_WRONLY | O_RDWR) >= 0,
+           "step8: invalid open flags accepted");
+  panic_on(vfs->mkdir("/l4e/hello.txt/x") >= 0,
+           "step8: mkdir under file accepted");
+  panic_on(vfs->link("/l4e/sub", "/l4e/sublink") >= 0,
+           "step8: link directory accepted");
+  panic_on(vfs->unlink("/l4e/hello.txt/nope") >= 0,
+           "step8: unlink under file accepted");
+
+  l4_step8_check_text("/l4e/marker", l4_step8_marker,
+                      (uint32_t)(sizeof(l4_step8_marker) - 1),
+                      "step8: marker readback mismatch");
+  l4_step8_check_text("/l4e/hello.txt", l4_step8_hello,
+                      (uint32_t)(sizeof(l4_step8_hello) - 1),
+                      "step8: hello readback mismatch");
+  l4_step8_check_text("/l4e/hardlink", l4_step8_hello,
+                      (uint32_t)(sizeof(l4_step8_hello) - 1),
+                      "step8: hardlink readback mismatch");
+  l4_step8_check_text("/l4e/sub/relative.txt", l4_step8_nested,
+                      (uint32_t)(sizeof(l4_step8_nested) - 1),
+                      "step8: nested readback mismatch");
+  l4_step8_check_text("/l4e/h2", l4_step8_link,
+                      (uint32_t)(sizeof(l4_step8_link) - 1),
+                      "step8: h2 readback mismatch");
+  l4_step8_check_procf_dev();
+
+  l4_step8_delay_ms(1200);
+  printf("[step8] PASS: workload + easy APIs written; reboot same image for "
+         "persistence\n");
+  for (;;)
+    yield();
+}
+
+static void l4_step8_init(void) {
+  panic_on(kmt->create(&l4_step8_main_task, "step8-main",
+                       l4_step8_main_worker, NULL) != 0,
+           "step8: create main task failed");
 }
 
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
@@ -1514,12 +2764,20 @@ void selftest_init(void) {
   step4_prep_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
   step4_init();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 5)
+  l4_step5_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
   step5_init();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 6)
+  l4_step6_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
   step6_init();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 7)
+  l4_step7_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
   step7_init();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 8)
+  l4_step8_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 8)
   step8_init();
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 9)
@@ -1538,12 +2796,20 @@ void selftest_run(void) {
   // 步骤 4 自测线程已在 vfs->init() 之后由 selftest_init() 创建。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 4)
   step4_run();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 5)
+  // 步骤 5 自测线程已在 vfs->init() 之后由 selftest_init() 创建。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 5)
   step5_run();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 6)
+  // 步骤 6 自测线程已在 vfs->init() 之后由 selftest_init() 创建。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 6)
   step6_run();
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 7)
+  // 步骤 7 自测线程已在 vfs->init() 之后由 selftest_init() 创建。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 7)
   // 步骤 7 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
+#elif defined(DEBUG_LOCAL) && defined(L4_SELFTEST) && (SELFTEST_STEP == 8)
+  // 步骤 8 自测线程已在 vfs->init() 之后由 selftest_init() 创建。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 8)
   // 步骤 8 的测试/监控线程已在 os_init 中创建，idle 直接进入 yield 循环。
 #elif defined(DEBUG_LOCAL) && (SELFTEST_STEP == 9)

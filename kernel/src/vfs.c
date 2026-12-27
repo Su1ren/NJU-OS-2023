@@ -7,12 +7,41 @@
 _Static_assert(sizeof(struct ufs_dirent) == UFS_DIRENT_SIZE,
                "struct ufs_dirent does not match UFS_DIRENT_SIZE");
 
+enum procfs_type {
+  PROC_ROOT = 0, // /proc 根目录
+  PROC_TID_DIR,  // /proc/<tid> 目录
+  PROC_NAME,     // /proc/<tid>/name 文件
+  PROC_CPUINFO,  // /proc/cpuinfo 文件
+  PROC_MEMINFO,  // /proc/meminfo 文件
+};
+
+enum devfs_type {
+  DEV_ROOT = 0, // /dev 根目录
+  DEV_ZERO,     // /dev/zero 文件
+  DEV_NULL,     // /dev/null 文件
+  DEV_RANDOM,   // /dev/random 文件
+  DEV_SDA,      // /dev/sda 文件
+};
+
+struct procfs_priv {
+  enum procfs_type type;
+  uint32_t tid;
+  char name[MAX_NAME_LEN];
+  uint32_t name_len;
+};
+
+struct devfs_priv {
+  enum devfs_type type;
+  device_t *dev; // DEV_SDA 指向真实设备 dev_sda，虚拟设备为 NULL
+};
+
 // VFS 实验: https://jyywiki.cn/OS/2021/labs/L3.html
 // 三个文件系统: ufs (挂载在 /) + procfs (/proc) + devfs (/dev)
 // 磁盘设备通过 dev->lookup("sda") 拿到，接口语义见实验页面 2.2 节。
 // 注意: 全部 API 除了 vfs->init() 之外都可能被多个线程并发调用。
 static device_t *dev_sda; // sda 设备指针，vfs->init() 时初始化
 static sem_t vfs_lock; // 全局 VFS 锁，保护全局文件描述符表和挂载点表
+static bool vfs_inited; // vfs->init() 完成后置 true，供 teardown 清理使用
 static struct ufs_sb sb; // 全局 superblock，vfs->init() 时初始化
 static struct vfs_inode root_vfs_inode;  // / 的内存 inode
 static struct vfs_inode proc_root_inode; // /proc 的内存 inode
@@ -83,6 +112,32 @@ static void vfs_file_unref(struct vfs_file *f) {
       vfs_inode_unref(f->inode);
     pmm->free(f);
   }
+}
+
+static void ufs_sync(void);
+
+/* 回收线程的 VFS 上下文：关闭全部 fd、释放 cwd 引用并释放 ctx 本身。
+ * 由 kmt_teardown 在将线程摘出调度队列之后、释放其内核栈之前调用。 */
+void vfs_task_cleanup(task_t *task) {
+  if (!task || !vfs_inited || !task->vfs_ctx)
+    return;
+  kmt->sem_wait(&vfs_lock);
+  struct vfs_ctx *ctx = task->vfs_ctx;
+  if (ctx) {
+    task->vfs_ctx = NULL;
+    for (int fd = 0; fd < MAX_FDS; fd++) {
+      struct vfs_file *f = ctx->fs_table[fd];
+      if (f) {
+        ctx->fs_table[fd] = NULL;
+        vfs_file_unref(f);
+      }
+    }
+    if (ctx->cwd)
+      vfs_inode_unref(ctx->cwd);
+    pmm->free(ctx);
+    ufs_sync();
+  }
+  kmt->sem_signal(&vfs_lock);
 }
 
 /* 取得当前线程的 VFS 上下文；首次调用时惰性创建。调用者需持有 vfs_lock。 */
@@ -996,21 +1051,353 @@ static void ufs_release(struct vfs_inode *inode) {
   inode->priv = NULL;
 }
 
-/* -------------------------------------------------------------------------
- * procfs 占位操作表：步骤 5 实现动态线程目录与 cpuinfo/meminfo
- * ------------------------------------------------------------------------- */
-static struct vfs_inode *procfs_lookup(struct vfs_inode *dir,
-                                       const char *name) {
-  (void)dir;
-  (void)name;
-  return NULL; // 步骤 5 实现
+/* =========================================================================
+ * procfs 对象框架（步骤 5）
+ *
+ * 设计约定：
+ *   - 每个 procfs inode 的 priv 指向 struct procfs_priv；
+ *   - /proc 根：ino=1, type=PROC_ROOT，priv 使用静态 procfs_root_priv；
+ *   - /proc/<tid>：type=PROC_TID_DIR，priv->tid 保存 tid；
+ *   - /proc/<tid>/name：type=PROC_NAME，priv->name/name_len 保存 lookup 时
+ *     复制出的线程名（此后线程退出也不再访问 task_t）；
+ *   - /proc/cpuinfo、/proc/meminfo：type=PROC_CPUINFO/PROC_MEMINFO，ino 固定；
+ *   - 动态 inode 统一用 procfs_new_inode() 分配，procfs_release() 释放 priv。
+ * ========================================================================= */
+#define PROC_INO_ROOT 1u
+#define PROC_INO_CPUINFO 2u
+#define PROC_INO_MEMINFO 3u
+#define PROC_INO_TID_BASE 1000u
+#define PROC_INO_NAME_BASE 2000u
+
+static struct vfs_inode *procfs_lookup(struct vfs_inode *dir, const char *name);
+static int procfs_read(struct vfs_file *file, void *buf, size_t count);
+static int procfs_write(struct vfs_file *file, const void *buf, size_t count);
+static int procfs_fstat(struct vfs_inode *inode, struct ufs_stat *buf);
+static int procfs_create(struct vfs_inode *dir, const char *name, int flags,
+                         struct vfs_inode **out);
+static int procfs_mkdir(struct vfs_inode *dir, const char *name);
+static int procfs_link(struct vfs_inode *old, const char *name,
+                       struct vfs_inode *target);
+static int procfs_unlink(struct vfs_inode *dir, const char *name);
+static void procfs_release(struct vfs_inode *inode);
+
+static const fs_ops_t procfs_ops = {
+    .lookup = procfs_lookup,
+    .read = procfs_read,
+    .write = procfs_write,
+    .fstat = procfs_fstat,
+    .create = procfs_create,
+    .mkdir = procfs_mkdir,
+    .link = procfs_link,
+    .unlink = procfs_unlink,
+    .release = procfs_release,
+};
+
+/* /proc 根的静态私有数据；vfs_init() 中把 proc_root_inode.priv 指向它。 */
+static struct procfs_priv procfs_root_priv = {
+    .type = PROC_ROOT,
+};
+
+static inline bool procfs_priv_is_dir(enum procfs_type type) {
+  return type == PROC_ROOT || type == PROC_TID_DIR;
 }
 
+static inline uint32_t procfs_tid_dir_ino(uint32_t tid) {
+  return PROC_INO_TID_BASE + tid;
+}
+
+static inline uint32_t procfs_name_ino(uint32_t tid) {
+  return PROC_INO_NAME_BASE + tid;
+}
+
+static inline uint32_t procfs_dir_size(size_t n_entries) {
+  return (uint32_t)(n_entries * UFS_DIRENT_SIZE);
+}
+
+/* 生成 cpuinfo/meminfo 文本，返回实际写入长度（不超过 cap-1）。 */
+static inline int procfs_cpuinfo_text(char *buf, size_t cap) {
+  if (!buf || cap == 0)
+    return 0;
+  int n = snprintf(buf, cap, "processor count: %d\n", cpu_count());
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  if ((size_t)n >= cap)
+    n = (int)cap - 1;
+  return n;
+}
+
+static inline int procfs_meminfo_text(char *buf, size_t cap) {
+  if (!buf || cap == 0)
+    return 0;
+  int n = snprintf(buf, cap, "MemTotal: unavailable\n");
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  if ((size_t)n >= cap)
+    n = (int)cap - 1;
+  return n;
+}
+
+/* 从 data[offset..len) 复制到 buf；不修改 file->offset（由 VFS 核心推进）。 */
+static inline int procfs_read_buf(const char *data, uint32_t len,
+                                  int32_t offset, void *buf, size_t count) {
+  if (!data || (!buf && count > 0) || offset < 0)
+    return -1;
+  uint32_t off = (uint32_t)offset;
+  if (off >= len)
+    return 0;
+  uint32_t avail = len - off;
+  if (count > avail)
+    count = avail;
+  if (count > 0)
+    memcpy(buf, data + off, count);
+  return (int)count;
+}
+
+/* 从目录项数组按字节流读取，自动处理 file->offset 与跨目录项的部分读取。 */
+static inline int procfs_read_dirents(const struct ufs_dirent *ents,
+                                      size_t n_entries, struct vfs_file *file,
+                                      void *buf, size_t count) {
+  if (!file || (!buf && count > 0) || (!ents && n_entries > 0) ||
+      file->offset < 0)
+    return -1;
+  if (count == 0)
+    return 0;
+  uint64_t total = (uint64_t)n_entries * UFS_DIRENT_SIZE;
+  uint64_t off = (uint64_t)file->offset;
+  if (off >= total)
+    return 0;
+  uint64_t avail = total - off;
+  if (count > avail)
+    count = (size_t)avail;
+  memcpy(buf, (const uint8_t *)ents + off, count);
+  return (int)count;
+}
+
+/* 清零并填充一个目录项；名字超长时截断到 UFS_NAME_MAX（27 字符）。 */
+static inline void procfs_dirent_init(struct ufs_dirent *de, uint32_t ino,
+                                      const char *name) {
+  if (!de)
+    return;
+  memset(de, 0, sizeof(*de));
+  de->inode = ino;
+  if (name) {
+    size_t n = strlen(name);
+    if (n > UFS_NAME_MAX)
+      n = UFS_NAME_MAX;
+    memcpy(de->name, name, n);
+  }
+}
+
+/* 严格解析十进制 tid（只接受正整数，拒绝前导 0 与溢出）；成功返回 0。 */
+static inline int procfs_parse_tid(const char *name, uint32_t *tid_out) {
+  if (!name || !tid_out || name[0] == '\0' || name[0] == '0')
+    return -1;
+  uint64_t v = 0;
+  for (const char *p = name; *p; p++) {
+    if (*p < '0' || *p > '9')
+      return -1;
+    v = v * 10u + (uint64_t)(*p - '0');
+    if (v > 0xffffffffu)
+      return -1;
+  }
+  *tid_out = (uint32_t)v;
+  return 0;
+}
+
+/* 把 tid 格式化为十进制字符串，返回长度（用于 /proc 目录项名字）。 */
+static inline int procfs_format_tid(char *buf, size_t cap, uint32_t tid) {
+  if (!buf || cap == 0)
+    return 0;
+  int n = snprintf(buf, cap, "%u", (unsigned)tid);
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  if ((size_t)n >= cap)
+    n = (int)cap - 1;
+  return n;
+}
+
+/* 分配一个 procfs inode（返回时持有一个引用）；name 用于 PROC_NAME 文件。 */
+static inline struct vfs_inode *procfs_new_inode(struct vfs_inode *parent,
+                                                 enum procfs_type type,
+                                                 uint32_t ino, uint32_t tid,
+                                                 const char *name) {
+  struct vfs_inode *ip = vfs_inode_alloc();
+  if (!ip)
+    return NULL;
+  struct procfs_priv *pi = pmm->alloc(sizeof(*pi));
+  if (!pi) {
+    pmm->free(ip);
+    return NULL;
+  }
+  memset(pi, 0, sizeof(*pi));
+  pi->type = type;
+  pi->tid = tid;
+  if (name) {
+    size_t n = strlen(name);
+    if (n >= MAX_NAME_LEN)
+      n = MAX_NAME_LEN - 1;
+    memcpy(pi->name, name, n);
+    pi->name[n] = '\0';
+    pi->name_len = (uint32_t)n;
+  }
+  ip->ino = ino;
+  ip->type = procfs_priv_is_dir(type) ? T_DIR : T_FILE;
+  ip->size = 0;
+  if (type == PROC_NAME) {
+    ip->size = pi->name_len;
+  } else if (type == PROC_TID_DIR) {
+    ip->size = procfs_dir_size(3); // . / .. / name
+  } else if (type == PROC_CPUINFO || type == PROC_MEMINFO) {
+    char tmp[128];
+    ip->size = (uint32_t)(type == PROC_CPUINFO
+                              ? procfs_cpuinfo_text(tmp, sizeof(tmp))
+                              : procfs_meminfo_text(tmp, sizeof(tmp)));
+  }
+  ip->ops = &procfs_ops;
+  ip->mount = (parent && parent->mount) ? parent->mount : &mounts[1];
+  ip->parent = parent;
+  ip->priv = pi;
+  return ip;
+}
+
+/* 若 inode 是 procfs 动态对象则释放其 priv；静态根 inode 的 priv 不释放。 */
+static void procfs_release(struct vfs_inode *inode) {
+  if (!inode || inode == &proc_root_inode)
+    return;
+  if (inode->priv) {
+    pmm->free(inode->priv);
+    inode->priv = NULL;
+  }
+}
+
+static struct vfs_inode *procfs_lookup(struct vfs_inode *dir,
+                                       const char *name) {
+  if (!dir || dir->type != T_DIR || dir->ops != &procfs_ops || !dir->priv ||
+      !name)
+    return NULL;
+  const struct procfs_priv *di = dir->priv;
+  switch (di->type) {
+  case PROC_ROOT: {
+    if (strcmp(name, ".") == 0) {
+      vfs_inode_ref(dir);
+      return dir;
+    } else if (strcmp(name, "..") == 0) {
+      vfs_inode_ref(&root_vfs_inode);
+      return &root_vfs_inode;
+    } else if (strcmp(name, "cpuinfo") == 0) {
+      return procfs_new_inode(dir, PROC_CPUINFO, PROC_INO_CPUINFO, 0, NULL);
+    } else if (strcmp(name, "meminfo") == 0) {
+      return procfs_new_inode(dir, PROC_MEMINFO, PROC_INO_MEMINFO, 0, NULL);
+    } else {
+      // 不属于上述情况，尝试解析为 tid 目录
+      uint32_t tid = 0;
+      if (procfs_parse_tid(name, &tid) == 0) {
+        struct kmt_stack_info ti;
+        // 从内核线程表查找 tid，若存在则创建对应的 procfs 目录 inode
+        if (kmt_task_lookup(tid, &ti)) {
+          return procfs_new_inode(dir, PROC_TID_DIR, procfs_tid_dir_ino(tid),
+                                  tid, NULL);
+        }
+      }
+    }
+    break;
+  }
+  case PROC_TID_DIR: {
+    if (strcmp(name, ".") == 0) {
+      vfs_inode_ref(dir);
+      return dir;
+    } else if (strcmp(name, "..") == 0) {
+      vfs_inode_ref(&proc_root_inode);
+      return &proc_root_inode;
+    } else if (strcmp(name, "name") == 0) {
+      // 若 name 文件存在，则创建对应的 procfs 文件 inode
+      struct kmt_stack_info ti;
+      if (kmt_task_lookup(di->tid, &ti)) {
+        return procfs_new_inode(dir, PROC_NAME, procfs_name_ino(di->tid),
+                                di->tid, ti.name);
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return NULL;
+}
+
+// 在读取 procfs 文件时，根据 file 类型动态生成内容并返回给用户。
+// 对于目录，返回目录项列表。
 static int procfs_read(struct vfs_file *file, void *buf, size_t count) {
-  (void)file;
-  (void)buf;
-  (void)count;
-  return -1; // 步骤 5 实现
+  if (!file || !file->inode || !file->inode->priv || (!buf && count > 0))
+    return -1;
+  const struct procfs_priv *pi = file->inode->priv;
+  switch (pi->type) {
+  case PROC_NAME:
+    return procfs_read_buf(pi->name, pi->name_len, file->offset, buf, count);
+  case PROC_CPUINFO:
+  case PROC_MEMINFO: {
+    char tmp[256];
+    int len = (pi->type == PROC_CPUINFO)
+                  ? procfs_cpuinfo_text(tmp, sizeof(tmp))
+                  : procfs_meminfo_text(tmp, sizeof(tmp));
+    return procfs_read_buf(tmp, (uint32_t)len, file->offset, buf, count);
+  }
+  case PROC_ROOT: {
+    // 先查询总数再分配快照，避免任务增减时越界访问或留下未初始化目录项
+    size_t n_threads = kmt_task_snapshot(NULL, 0);
+    struct kmt_stack_info *snapshots = NULL;
+    if (n_threads > 0) {
+      snapshots = pmm->alloc(n_threads * sizeof(*snapshots));
+      if (!snapshots)
+        return -1;
+      size_t actual_threads = kmt_task_snapshot(snapshots, n_threads);
+      // 期间若有线程退出，快照只填了 actual_threads 项；若新建线程导致总数
+      // 增大，则当前缓冲区只有 n_threads 项，按容量截断。
+      if (actual_threads < n_threads)
+        n_threads = actual_threads;
+    }
+    size_t n_entries = 4 + n_threads; // . / .. / cpuinfo / meminfo + tid dirs
+    struct ufs_dirent *ents = pmm->alloc(n_entries * sizeof(*ents));
+    if (!ents) {
+      if (snapshots)
+        pmm->free(snapshots);
+      return -1;
+    }
+    // 填充目录项
+    procfs_dirent_init(&ents[0], file->inode->ino, ".");
+    procfs_dirent_init(&ents[1], root_vfs_inode.ino, "..");
+    procfs_dirent_init(&ents[2], PROC_INO_CPUINFO, "cpuinfo");
+    procfs_dirent_init(&ents[3], PROC_INO_MEMINFO, "meminfo");
+    // 填充每个 tid 目录项
+    for (size_t i = 0; i < n_threads; i++) {
+      char tid_name[16];
+      (void)procfs_format_tid(tid_name, sizeof(tid_name), snapshots[i].tid);
+      procfs_dirent_init(&ents[4 + i], procfs_tid_dir_ino(snapshots[i].tid),
+                         tid_name);
+    }
+    if (snapshots)
+      pmm->free(snapshots);
+    file->inode->size = procfs_dir_size(n_entries);
+    int ret = procfs_read_dirents(ents, n_entries, file, buf, count);
+    pmm->free(ents);
+
+    return ret;
+  }
+  case PROC_TID_DIR: {
+    struct ufs_dirent ents[3];
+    procfs_dirent_init(&ents[0], file->inode->ino, ".");
+    procfs_dirent_init(&ents[1], proc_root_inode.ino, "..");
+    procfs_dirent_init(&ents[2], procfs_name_ino(pi->tid), "name");
+    return procfs_read_dirents(ents, 3, file, buf, count);
+  }
+  }
+  return -1;
 }
 
 static int procfs_write(struct vfs_file *file, const void *buf, size_t count) {
@@ -1021,9 +1408,45 @@ static int procfs_write(struct vfs_file *file, const void *buf, size_t count) {
 }
 
 static int procfs_fstat(struct vfs_inode *inode, struct ufs_stat *buf) {
-  (void)inode;
-  (void)buf;
-  return -1; // 步骤 5 实现
+  if (!inode || !buf || !inode->priv)
+    return -1;
+  const struct procfs_priv *pi = inode->priv;
+  switch (pi->type) {
+  case PROC_ROOT: {
+    buf->id = inode->ino;
+    buf->type = T_DIR;
+    int n_threads = kmt_active_count();
+    buf->size = procfs_dir_size(4 + (size_t)n_threads);
+    inode->size = buf->size;
+    return 0;
+  }
+  case PROC_TID_DIR: {
+    buf->id = inode->ino;
+    buf->type = T_DIR;
+    buf->size = procfs_dir_size(3); // . / .. / name
+    inode->size = buf->size;
+    return 0;
+  }
+  case PROC_NAME: {
+    buf->id = inode->ino;
+    buf->type = T_FILE;
+    buf->size = pi->name_len;
+    inode->size = buf->size;
+    return 0;
+  }
+  case PROC_CPUINFO:
+  case PROC_MEMINFO: {
+    char tmp[256];
+    buf->id = inode->ino;
+    buf->type = T_FILE;
+    buf->size = (uint32_t)((pi->type == PROC_CPUINFO)
+                               ? procfs_cpuinfo_text(tmp, sizeof(tmp))
+                               : procfs_meminfo_text(tmp, sizeof(tmp)));
+    inode->size = buf->size;
+    return 0;
+  }
+  }
+  return -1;
 }
 
 static int procfs_create(struct vfs_inode *dir, const char *name, int flags,
@@ -1055,50 +1478,272 @@ static int procfs_unlink(struct vfs_inode *dir, const char *name) {
   return -1; // procfs 不支持 unlink
 }
 
-static void procfs_release(struct vfs_inode *inode) {
-  (void)inode;
-  // 步骤 5 释放 procfs inode 私有资源
-}
+/* =========================================================================
+ * devfs 对象框架（步骤 6）
+ *
+ * 设计约定：
+ *   - /dev 根 inode（dev_root_inode）：ino=DEV_INO_ROOT，priv 使用静态
+ *     devfs_root_priv（type=DEV_ROOT）；
+ *   - /dev/{zero,null,random,sda}：按 devfs_entries[] 映射类型和 inode 号，
+ *     lookup 时由 devfs_new_inode() 分配 T_FILE inode 与 devfs_priv；
+ *   - devfs_priv.type 决定读写语义；DEV_SDA 的 dev 指向 dev_sda 真实设备；
+ *   - devfs 不支持创建/删除/链接；目录项大小仍为 UFS_DIRENT_SIZE(32)。
+ * ========================================================================= */
+static struct vfs_inode *devfs_lookup(struct vfs_inode *dir, const char *name);
+static int devfs_read(struct vfs_file *file, void *buf, size_t count);
+static int devfs_write(struct vfs_file *file, const void *buf, size_t count);
+static int devfs_fstat(struct vfs_inode *inode, struct ufs_stat *buf);
+static int devfs_create(struct vfs_inode *dir, const char *name, int flags,
+                        struct vfs_inode **out);
+static int devfs_mkdir(struct vfs_inode *dir, const char *name);
+static int devfs_link(struct vfs_inode *old, const char *name,
+                      struct vfs_inode *target);
+static int devfs_unlink(struct vfs_inode *dir, const char *name);
+static void devfs_release(struct vfs_inode *inode);
 
-static const fs_ops_t procfs_ops = {
-    .lookup = procfs_lookup,
-    .read = procfs_read,
-    .write = procfs_write,
-    .fstat = procfs_fstat,
-    .create = procfs_create,
-    .mkdir = procfs_mkdir,
-    .link = procfs_link,
-    .unlink = procfs_unlink,
-    .release = procfs_release,
+static const fs_ops_t devfs_ops = {
+    .lookup = devfs_lookup,
+    .read = devfs_read,
+    .write = devfs_write,
+    .fstat = devfs_fstat,
+    .create = devfs_create,
+    .mkdir = devfs_mkdir,
+    .link = devfs_link,
+    .unlink = devfs_unlink,
+    .release = devfs_release,
 };
 
-/* -------------------------------------------------------------------------
- * devfs 占位操作表：步骤 6 实现 zero/null/random/sda 设备转发
- * ------------------------------------------------------------------------- */
+#define DEV_INO_ROOT 1u
+#define DEV_INO_ZERO 2u
+#define DEV_INO_NULL 3u
+#define DEV_INO_RANDOM 4u
+#define DEV_INO_SDA 5u
+
+struct devfs_entry {
+  const char *name;
+  enum devfs_type type;
+  uint32_t ino;
+};
+
+static const struct devfs_entry devfs_entries[] = {
+    {"zero", DEV_ZERO, DEV_INO_ZERO},
+    {"null", DEV_NULL, DEV_INO_NULL},
+    {"random", DEV_RANDOM, DEV_INO_RANDOM},
+    {"sda", DEV_SDA, DEV_INO_SDA},
+};
+#define DEVFS_DEVICE_COUNT (sizeof(devfs_entries) / sizeof(devfs_entries[0]))
+#define DEVFS_DIR_ENTRIES (2u + DEVFS_DEVICE_COUNT) // "." + ".." + 设备
+
+static struct devfs_priv devfs_root_priv = {
+    .type = DEV_ROOT,
+    .dev = NULL,
+};
+
+static inline uint32_t devfs_dir_size(void) {
+  return (uint32_t)(DEVFS_DIR_ENTRIES * UFS_DIRENT_SIZE);
+}
+
+static inline uint32_t devfs_sda_disk_size(void) {
+  if (!dev_sda || !dev_sda->ptr)
+    return 0;
+  sd_t *sd = dev_sda->ptr;
+  return (uint32_t)((uint64_t)sd->blkcnt * (uint64_t)sd->blksz);
+}
+
+/* 把设备名映射为 devfs_type 与 inode 号；未知名字返回 false。 */
+static inline bool devfs_device_by_name(const char *name, enum devfs_type *type,
+                                        uint32_t *ino) {
+  if (!name || !type || !ino)
+    return false;
+  for (size_t i = 0; i < DEVFS_DEVICE_COUNT; i++) {
+    if (strcmp(name, devfs_entries[i].name) == 0) {
+      *type = devfs_entries[i].type;
+      *ino = devfs_entries[i].ino;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* 复用 procfs 的通用目录项辅助（32 字节 ufs_dirent）。 */
+static inline void devfs_dirent_init(struct ufs_dirent *de, uint32_t ino,
+                                     const char *name) {
+  procfs_dirent_init(de, ino, name);
+}
+
+static inline int devfs_read_dirents(const struct ufs_dirent *ents,
+                                     size_t n_entries, struct vfs_file *file,
+                                     void *buf, size_t count) {
+  return procfs_read_dirents(ents, n_entries, file, buf, count);
+}
+
+/* 分配一个 devfs 设备文件 inode（返回时持有一个引用）。 */
+static inline struct vfs_inode *
+devfs_new_inode(struct vfs_inode *parent, enum devfs_type type, uint32_t ino) {
+  struct vfs_inode *ip = vfs_inode_alloc();
+  if (!ip)
+    return NULL;
+  struct devfs_priv *di = pmm->alloc(sizeof(*di));
+  if (!di) {
+    pmm->free(ip);
+    return NULL;
+  }
+  memset(di, 0, sizeof(*di));
+  di->type = type;
+  di->dev = (type == DEV_SDA) ? dev_sda : NULL;
+  ip->ino = ino;
+  ip->type = T_FILE;
+  ip->size = (type == DEV_SDA) ? devfs_sda_disk_size() : 0;
+  ip->ops = &devfs_ops;
+  ip->mount = (parent && parent->mount) ? parent->mount : &mounts[2];
+  ip->parent = parent;
+  ip->priv = di;
+  return ip;
+}
+
+static void devfs_release(struct vfs_inode *inode) {
+  if (!inode || inode == &dev_root_inode)
+    return;
+  if (inode->priv) {
+    pmm->free(inode->priv);
+    inode->priv = NULL;
+  }
+}
+
 static struct vfs_inode *devfs_lookup(struct vfs_inode *dir, const char *name) {
-  (void)dir;
-  (void)name;
-  return NULL; // 步骤 6 实现
+  if (!dir || dir->type != T_DIR || dir->ops != &devfs_ops || !name)
+    return NULL;
+  if (dir != &dev_root_inode)
+    return NULL;
+  if (strcmp(name, ".") == 0) {
+    vfs_inode_ref(dir);
+    return dir;
+  } else if (strcmp(name, "..") == 0) {
+    vfs_inode_ref(&root_vfs_inode);
+    return &root_vfs_inode;
+  } else {
+    enum devfs_type type;
+    uint32_t ino;
+    if (devfs_device_by_name(name, &type, &ino)) {
+      return devfs_new_inode(dir, type, ino);
+    }
+  }
+  return NULL;
 }
 
 static int devfs_read(struct vfs_file *file, void *buf, size_t count) {
-  (void)file;
-  (void)buf;
-  (void)count;
-  return -1; // 步骤 6 实现
+  if (!file || !file->inode || !file->inode->priv || (!buf && count > 0))
+    return -1;
+  const struct devfs_priv *di = file->inode->priv;
+  switch (di->type) {
+  case DEV_ROOT: {
+    struct ufs_dirent *ents = pmm->alloc(DEVFS_DIR_ENTRIES * sizeof(*ents));
+    if (!ents)
+      return -1;
+    devfs_dirent_init(&ents[0], file->inode->ino, ".");
+    devfs_dirent_init(&ents[1], root_vfs_inode.ino, "..");
+    for (size_t i = 0; i < DEVFS_DEVICE_COUNT; i++) {
+      devfs_dirent_init(&ents[2 + i], devfs_entries[i].ino,
+                        devfs_entries[i].name);
+    }
+    int ret = devfs_read_dirents(ents, DEVFS_DIR_ENTRIES, file, buf, count);
+    pmm->free(ents);
+    return ret;
+  }
+  case DEV_ZERO:
+    memset(buf, 0, count);
+    return (int)count;
+  case DEV_NULL:
+    return 0; // EOF
+  case DEV_RANDOM: {
+    // 使用 timer 和 CPU id 作为种子生成随机字节
+    uint64_t seed =
+        (uint64_t)io_read(AM_TIMER_UPTIME).us ^ (uint64_t)cpu_current();
+    uint8_t *p = (uint8_t *)buf;
+    for (size_t i = 0; i < count; i++) {
+      seed = seed * 1103515245 + 12345;
+      p[i] = (uint8_t)(seed >> 16) & 0xff;
+    }
+    return (int)count;
+  }
+  case DEV_SDA: {
+    if (!di->dev || !di->dev->ptr)
+      return -1;
+    sd_t *sd = di->dev->ptr;
+    uint64_t offset = (uint64_t)file->offset;
+    uint64_t disk_size = (uint64_t)sd->blkcnt * (uint64_t)sd->blksz;
+    if (offset >= disk_size)
+      return 0; // EOF
+    if (offset + count > disk_size)
+      count = (size_t)(disk_size - offset);
+    int nread = di->dev->ops->read(di->dev, (int)offset, buf, (int)count);
+    return nread;
+  }
+  default:
+    break;
+  }
+  return -1;
 }
 
 static int devfs_write(struct vfs_file *file, const void *buf, size_t count) {
-  (void)file;
-  (void)buf;
-  (void)count;
-  return -1; // 步骤 6 实现
+  if (!file || !file->inode || !file->inode->priv || (!buf && count > 0))
+    return -1;
+  const struct devfs_priv *di = file->inode->priv;
+  switch (di->type) {
+  case DEV_NULL:
+    return (int)count;
+  case DEV_SDA: {
+    if (!di->dev || !di->dev->ptr)
+      return -1;
+    // 边界检查
+    sd_t *sd = di->dev->ptr;
+    uint64_t offset = (uint64_t)file->offset;
+    uint64_t disk_size = (uint64_t)sd->blkcnt * (uint64_t)sd->blksz;
+    if (offset >= disk_size)
+      return -1; // 超出范围
+    if (offset + count > disk_size)
+      count = (size_t)(disk_size - offset);
+    return di->dev->ops->write(di->dev, (int)file->offset, buf, (int)count);
+  }
+  case DEV_ZERO:
+  case DEV_RANDOM:
+  case DEV_ROOT:
+    return -1; // 只读设备或目录不可写
+  default:
+    break;
+  }
+  return -1;
 }
 
 static int devfs_fstat(struct vfs_inode *inode, struct ufs_stat *buf) {
-  (void)inode;
-  (void)buf;
-  return -1; // 步骤 6 实现
+  if (!inode || !buf || !inode->priv)
+    return -1;
+  const struct devfs_priv *di = inode->priv;
+  switch (di->type) {
+  case DEV_ROOT:
+    buf->id = inode->ino;
+    buf->type = T_DIR;
+    buf->size = devfs_dir_size();
+    inode->size = buf->size;
+    return 0;
+  case DEV_ZERO:
+  case DEV_NULL:
+  case DEV_RANDOM:
+    buf->id = inode->ino;
+    buf->type = T_FILE;
+    buf->size = 0;
+    inode->size = buf->size;
+    return 0;
+  case DEV_SDA:
+    buf->id = inode->ino;
+    buf->type = T_FILE;
+    buf->size = devfs_sda_disk_size();
+    inode->size = buf->size;
+    return 0;
+  default:
+    break;
+  }
+  return -1;
 }
 
 static int devfs_create(struct vfs_inode *dir, const char *name, int flags,
@@ -1129,23 +1774,6 @@ static int devfs_unlink(struct vfs_inode *dir, const char *name) {
   (void)name;
   return -1; // devfs 不支持 unlink
 }
-
-static void devfs_release(struct vfs_inode *inode) {
-  (void)inode;
-  // 步骤 6 释放 devfs inode 私有资源
-}
-
-static const fs_ops_t devfs_ops = {
-    .lookup = devfs_lookup,
-    .read = devfs_read,
-    .write = devfs_write,
-    .fstat = devfs_fstat,
-    .create = devfs_create,
-    .mkdir = devfs_mkdir,
-    .link = devfs_link,
-    .unlink = devfs_unlink,
-    .release = devfs_release,
-};
 
 static void vfs_init() {
   kmt->sem_init(&vfs_lock, "vfs_lock", 1);
@@ -1220,28 +1848,31 @@ static void vfs_init() {
       .priv = &root_disk_inode, // 保存磁盘 inode 副本指针
   };
   proc_root_inode = (struct vfs_inode){
-      .ino = 1,
+      .ino = PROC_INO_ROOT,
       .type = T_DIR,
-      .size = 0,
+      .size = procfs_dir_size(4 + kmt_active_count()),
       .refcnt = 1,
       .ops = &procfs_ops,
       .mount = &mounts[1],
       .parent = &root_vfs_inode,
+      .priv = &procfs_root_priv,
   };
 
   dev_root_inode = (struct vfs_inode){
-      .ino = 1,
+      .ino = DEV_INO_ROOT,
       .type = T_DIR,
-      .size = 0,
+      .size = devfs_dir_size(),
       .refcnt = 1,
       .ops = &devfs_ops,
       .mount = &mounts[2],
       .parent = &root_vfs_inode,
+      .priv = &devfs_root_priv,
   };
+  vfs_inited = true;
 }
 
 /* =========================================================================
- * 路径解析：留给用户实现的核心部分
+ * 路径解析
  *
  * 约定：
  *   - 成功时返回 0；失败返回负数。

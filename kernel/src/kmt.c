@@ -5,6 +5,9 @@
 percpu_t percpu[MAX_CPU];
 spinlock_t sched_lock; // 全局调度锁，保护全局线程队列
 static task_t *runq_head, *runq_tail; // 全局线程队列的头尾指针
+static task_t *active_head; // 全局活动线程列表，由 sched_lock 保护
+
+static uint32_t next_tid; // 下一个线程 ID，0 保留给 idle 线程
 static Context *kmt_schedule(Event ev, Context *ctx);
 
 // 三个纯谓词检查器：调用方负责 panic_on(!...)。
@@ -32,6 +35,8 @@ bool task_check(task_t *t) {
   // idle 是 per-CPU 兜底线程：永不出现在任何队列里，且始终保持 RUNNING。
   if (t->is_idle && (t->state != TASK_RUNNING || t->on_runq || t->in_waitq))
     return false;
+  if (t->is_idle && t->tid != 0)
+    return false;
   if (!t->is_idle) {
     if (!t->stack_base || !t->kstack.start || !t->kstack.end)
       return false;
@@ -42,6 +47,16 @@ bool task_check(task_t *t) {
   }
   return true;
 }
+
+static void task_copy_name(task_t *task, const char *name) {
+  size_t n = strlen(name);
+  if (n >= MAX_NAME_LEN)
+    n = MAX_NAME_LEN - 1;
+  memcpy(task->name_buf, name, n);
+  task->name_buf[n] = '\0';
+  task->name = task->name_buf;
+}
+
 // 检查线程的上下文结构体的基本一致性。
 // 支持双特权级别（内核/用户）和多架构（x86_64/i386）。
 bool sane_context(task_t *t, Context *ctx) {
@@ -218,6 +233,30 @@ static void runq_remove_locked(task_t *task) {
   panic("runq_remove: task not found in runq");
 }
 
+static void active_enqueue_locked(task_t *task) {
+  panic_on(task->active_next != NULL, "active_enqueue: already enqueued");
+  panic_on(holding(&sched_lock) == false,
+           "active_enqueue: sched_lock not held");
+  task->active_next = active_head;
+  active_head = task;
+}
+
+static void active_remove_locked(task_t *task) {
+  panic_on(holding(&sched_lock) == false, "active_remove: sched_lock not held");
+  task_t *prev = NULL;
+  for (task_t *p = active_head; p; prev = p, p = p->active_next) {
+    if (p == task) {
+      if (prev)
+        prev->active_next = p->active_next;
+      else
+        active_head = p->active_next;
+      p->active_next = NULL;
+      return;
+    }
+  }
+  panic("active_remove: task not found in active list");
+}
+
 // 将每个 CPU 的开机执行流 os->run 交给专属 idle 线程
 // 用 kmt->create 创造栈，kmt_context_save 保存现场
 static Context *kmt_context_save(Event ev, Context *ctx) {
@@ -243,6 +282,8 @@ static void kmt_init(void) {
 
   kmt_spin_init(&sched_lock, "sched");
   runq_head = runq_tail = NULL;
+  active_head = NULL;
+  next_tid = 1; // 下一个线程 ID，0 保留给 idle 线程
 
   // 预先给每个 CPU 创造一个专属 idle 线程
   for (int i = 0; i < ncpu; i++) {
@@ -257,6 +298,7 @@ static void kmt_init(void) {
     panic_on(!idle, "kmt_init: failed to allocate idle task");
     memset(idle, 0, sizeof(*idle));
     idle->name = "idle";
+    idle->tid = 0; // idle 线程的 ID 固定为 0
     idle->context = NULL;
     idle->state = TASK_RUNNING;
     idle->on_cpu = true;
@@ -286,7 +328,8 @@ static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
   panic_on(!entry, "kmt_create: NULL entry");
 
   memset(task, 0, sizeof(*task));
-  task->name = name;
+  task->active_next = NULL;
+  task_copy_name(task, name);
   task->state = TASK_RUNNABLE;
   task->on_cpu = false;
   task->on_runq = false;
@@ -313,6 +356,10 @@ static int kmt_create(task_t *task, const char *name, void (*entry)(void *arg),
   // 所有字段与初始现场构造完毕后再入全局就绪队列，避免别的核看到半成品。
   kmt->spin_lock(&sched_lock);
   task->state = TASK_RUNNABLE;
+  task->tid = next_tid++;
+  if (next_tid == 0)
+    next_tid = 1; // 避免 tid 回绕到 0（0 保留给 idle）
+  active_enqueue_locked(task);
   runq_enqueue_locked(task);
   panic_on(!task_check(task), "kmt_create: invalid task after enqueue");
   kmt->spin_unlock(&sched_lock);
@@ -340,6 +387,8 @@ static void kmt_teardown(task_t *task) {
   if (task->on_runq) {
     runq_remove_locked(task);
   }
+  // 从全局活动线程列表摘除，避免被 kmt_task_snapshot 遍历到。
+  active_remove_locked(task);
   task->state = TASK_DEAD;
   task->context = NULL;
   task->wait_next = NULL;
@@ -351,6 +400,10 @@ static void kmt_teardown(task_t *task) {
   task->kstack.end = NULL;
   task->magic = TASK_POISON;
   kmt->spin_unlock(&sched_lock);
+
+  // 线程已不可调度：回收其 VFS 上下文（可能需等待 vfs_lock，故必须在
+  // sched_lock 之外调用，保持 sched_lock -> vfs_lock 的锁序不存在）。
+  vfs_task_cleanup(task);
 
   // 此时该线程已从所有队列移除且绝不可能再被调度，安全归还内核栈。
   if (stack) {
@@ -515,6 +568,7 @@ static void kmt_sem_signal(sem_t *sem) {
 
 void kmt_create_ustack(task_t *task, const char *name) {
   panic_on(!task, "kmt_alloc_ustack: NULL task");
+  panic_on(!name, "kmt_alloc_ustack: NULL name");
   // 分配栈空间
   task->stack_base = pmm->alloc(KSTACK_SIZE);
   panic_on(!task->stack_base,
@@ -522,7 +576,7 @@ void kmt_create_ustack(task_t *task, const char *name) {
   // task 初始化
   task->kstack.start = (char *)task->stack_base;
   task->kstack.end = (char *)task->stack_base + KSTACK_SIZE;
-  task->name = name;
+  task_copy_name(task, name);
   task->magic = TASK_MAGIC;
   task->state = TASK_RUNNABLE;
   task->on_cpu = false;
@@ -533,8 +587,16 @@ void kmt_create_ustack(task_t *task, const char *name) {
   task->cpu_seen_mask = 0;
   task->runq_next = NULL;
   task->wait_next = NULL;
+  task->active_next = NULL;
   task->uctx = NULL;
   task->proc = NULL;
+  task->vfs_ctx = NULL;
+  kmt->spin_lock(&sched_lock);
+  task->tid = next_tid++;
+  if (next_tid == 0)
+    next_tid = 1; // 避免 tid 回绕到 0（0 保留给 idle）
+  active_enqueue_locked(task);
+  kmt->spin_unlock(&sched_lock);
   uint64_t *canary = (uint64_t *)task->kstack.start;
   canary[0] = STACK_CANARY;
   canary[1] = STACK_CANARY;
@@ -549,6 +611,63 @@ void kmt_enqueue_utask(task_t *task) {
   runq_enqueue_locked(task);
   panic_on(!task_check(task), "kmt_enqueue_utask: invalid task after enqueue");
   kmt->spin_unlock(&sched_lock);
+}
+
+static void task_info_copy_name(char *dst, const char *src) {
+  size_t n = strlen(src);
+  if (n >= MAX_NAME_LEN)
+    n = MAX_NAME_LEN - 1;
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+size_t kmt_task_snapshot(struct kmt_stack_info *buf, size_t buf_len) {
+  size_t total = 0;
+  // 遍历全局活动线程列表：返回非 idle 线程总数，最多填充 buf_len 条
+  kmt->spin_lock(&sched_lock);
+  for (task_t *task = active_head; task; task = task->active_next) {
+    if (task->is_idle)
+      continue; // 忽略 idle 线程
+    if (buf && total < buf_len) {
+      buf[total].tid = task->tid;
+      task_info_copy_name(buf[total].name, task->name);
+      buf[total].state = task->state;
+    }
+    total++;
+  }
+  kmt->spin_unlock(&sched_lock);
+  return total;
+}
+
+bool kmt_task_lookup(uint32_t tid, struct kmt_stack_info *info) {
+  if (!info || tid == 0) {
+    return false; // 无效参数
+  }
+  // 遍历全局活动线程列表，查找指定 tid 的线程
+  kmt->spin_lock(&sched_lock);
+  for (task_t *task = active_head; task; task = task->active_next) {
+    if (task->tid == tid && !task->is_idle) {
+      info->tid = task->tid;
+      task_info_copy_name(info->name, task->name);
+      info->state = task->state;
+      kmt->spin_unlock(&sched_lock);
+      return true;
+    }
+  }
+  kmt->spin_unlock(&sched_lock);
+  return false; // 未找到指定 tid 的线程
+}
+
+uint32_t kmt_active_count(void) {
+  uint32_t count = 0;
+  kmt->spin_lock(&sched_lock);
+  for (task_t *task = active_head; task; task = task->active_next) {
+    if (!task->is_idle) {
+      count++;
+    }
+  }
+  kmt->spin_unlock(&sched_lock);
+  return count;
 }
 
 MODULE_DEF(kmt) = {

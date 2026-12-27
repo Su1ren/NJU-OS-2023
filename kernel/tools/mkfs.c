@@ -427,9 +427,8 @@ int main(int argc, char *argv[]) {
   /* Keep the kernel prefix intact and clear the filesystem area. */
   memset(disk + UFS_BASE, 0, size - UFS_BASE);
 
-  // TODO: mkfs
-  // 按递归目录树分配 inode、写入目录项、分配数据块、写入文件内容
-  // 写入 inode/bitmap/superblock 等元数据
+  // 按递归目录树分配 inode、写入目录项、分配数据块、写入文件内容，
+  // 并写入 inode/bitmap/superblock 等元数据。
   uint32_t nblocks = (uint32_t)((size - UFS_BASE) / UFS_BLOCK_SIZE);
   uint32_t entries = count_entries(argv[3]);
   if (entries == 0) {

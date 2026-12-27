@@ -12,6 +12,7 @@
 // Include these definitions in os.h.
 
 #include <common.h>
+#include <stdint.h>
 
 // 定义调试日志宏
 #ifdef DEBUG_LOCAL
@@ -23,7 +24,8 @@
 
 #define MAX_CPU 8
 #define MAX_IRQ 32
-#define MAX_FDS 256 // 每个进程最多打开的文件描述符数量
+#define MAX_FDS 256     // 每个进程最多打开的文件描述符数量
+#define MAX_NAME_LEN 64 // 线程/进程名称最大长度
 #define KSTACK_SIZE 8192
 #define STACK_CANARY 0xdeadbeefcafebabeULL
 #define TASK_MAGIC 0x5441534bU
@@ -58,7 +60,10 @@ enum proc_state {
 struct vfs_ctx;
 
 typedef struct task {
+  uint32_t tid; // 线程 ID，唯一标识一个线程
   const char *name;
+  char name_buf
+      [MAX_NAME_LEN]; // 用于存储线程名称的缓冲区，避免使用外部字符串指针
   Context *context;
   Context *uctx;     // 指向系统调用最外层的 trap frame
   struct proc *proc; // 所属进程（NULL 表示内核线程）
@@ -73,6 +78,7 @@ typedef struct task {
   Area kstack;
   struct task *runq_next;
   struct task *wait_next;
+  struct task *active_next; // 用于全局活动线程列表
   uint32_t magic;
   struct vfs_ctx *vfs_ctx; // 所属进程的 VFS 上下文（NULL 表示内核线程）
 } task_t;
@@ -81,6 +87,22 @@ bool task_check(task_t *task);
 // t == NULL 时只做 Context 基础合法性检查（步骤 5 尚无线程控制块）。
 bool sane_context(task_t *t, Context *ctx);
 bool check_stack_canary(task_t *t);
+
+// 线程销毁前回收其 VFS 上下文（fd 表与 cwd 引用）。由 kmt_teardown 调用；
+// vfs 尚未初始化或线程从未使用 VFS 时安全返回。
+void vfs_task_cleanup(task_t *task);
+
+struct kmt_stack_info {
+  uint32_t tid;
+  char name[MAX_NAME_LEN];
+  enum task_state state;
+};
+
+// 返回活动（非 idle）线程总数；最多向 buf 写入 min(总数, buf_len) 条，
+// buf 可为 NULL（此时只查询总数）。
+size_t kmt_task_snapshot(struct kmt_stack_info *buf, size_t buf_len);
+bool kmt_task_lookup(uint32_t tid, struct kmt_stack_info *info);
+uint32_t kmt_active_count(void);
 
 void kmt_create_ustack(task_t *task, const char *name);
 void kmt_enqueue_utask(task_t *task);
