@@ -1540,8 +1540,7 @@ static void l4_step7_verify_wl_tree(const char *path) {
     while ((nread = vfs->read(fd, buf, 1024)) > 0) {
       for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
            off += UFS_DIRENT_SIZE) {
-        const struct ufs_dirent *de =
-            (const struct ufs_dirent *)(buf + off);
+        const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
         if (de->name[0] == '.')
           continue;
         if (strcmp(path, "/") == 0 &&
@@ -1579,8 +1578,7 @@ static void l4_step7_traverse_all(const char *path) {
     while ((nread = vfs->read(fd, buf, 1024)) > 0) {
       for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
            off += UFS_DIRENT_SIZE) {
-        const struct ufs_dirent *de =
-            (const struct ufs_dirent *)(buf + off);
+        const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
         if (de->name[0] == '.')
           continue;
         char child[256];
@@ -1766,20 +1764,18 @@ static void l4_step7_main_worker(void *arg) {
   panic_on(rfd < 0, "step7: create shared record failed");
   uint8_t init_rec[STEP7_REC_SIZE];
   memset(init_rec, 0xEE, sizeof(init_rec));
-  panic_on(vfs->write(rfd, init_rec, sizeof(init_rec)) !=
-               (int)sizeof(init_rec),
+  panic_on(vfs->write(rfd, init_rec, sizeof(init_rec)) != (int)sizeof(init_rec),
            "step7: init shared record write failed");
   panic_on(vfs->close(rfd) != 0, "step7: init shared record close failed");
 
   l4_step7_all_done = 0;
   for (int i = 0; i < STEP7_NWORKERS; i++) {
     l4_step7_rounds_done[i] = 0;
-    panic_on(kmt->create(&l4_step7_worker_tasks[i], "step7-w",
-                         l4_step7_worker, (void *)(uintptr_t)i) != 0,
+    panic_on(kmt->create(&l4_step7_worker_tasks[i], "step7-w", l4_step7_worker,
+                         (void *)(uintptr_t)i) != 0,
              "step7: create worker failed");
   }
-  while (__atomic_load_n(&l4_step7_all_done, __ATOMIC_ACQUIRE) <
-         STEP7_NWORKERS)
+  while (__atomic_load_n(&l4_step7_all_done, __ATOMIC_ACQUIRE) < STEP7_NWORKERS)
     yield();
   for (int i = 0; i < STEP7_NWORKERS; i++)
     panic_on(__atomic_load_n(&l4_step7_rounds_done[i], __ATOMIC_ACQUIRE) !=
@@ -1811,8 +1807,7 @@ static void l4_step7_main_worker(void *arg) {
     panic_on(vfs->open("/no-such-path", O_RDONLY) >= 0,
              "step7: bad open accepted");
     panic_on(vfs->mkdir("/hard") >= 0, "step7: duplicate mkdir accepted");
-    panic_on(vfs->unlink("/no-such-file") >= 0,
-             "step7: bad unlink accepted");
+    panic_on(vfs->unlink("/no-such-file") >= 0, "step7: bad unlink accepted");
   }
   int fd = vfs->open("/", O_RDONLY);
   panic_on(fd < 0, "step7: lock leaked after errors");
@@ -1822,8 +1817,8 @@ static void l4_step7_main_worker(void *arg) {
   if (cpu_count() == 1) {
     l4_step7_ctx_ready = 0;
     kmt->sem_init(&l4_step7_ctx_sem, "step7 ctx", 0);
-    panic_on(kmt->create(&l4_step7_ctx_task, "step7-ctx",
-                         l4_step7_ctx_worker, NULL) != 0,
+    panic_on(kmt->create(&l4_step7_ctx_task, "step7-ctx", l4_step7_ctx_worker,
+                         NULL) != 0,
              "step7: create ctx worker failed");
     while (__atomic_load_n(&l4_step7_ctx_ready, __ATOMIC_ACQUIRE) == 0)
       yield();
@@ -1852,8 +1847,8 @@ static void l4_step7_main_worker(void *arg) {
 }
 
 static void l4_step7_init(void) {
-  panic_on(kmt->create(&l4_step7_main_task, "step7-main",
-                       l4_step7_main_worker, NULL) != 0,
+  panic_on(kmt->create(&l4_step7_main_task, "step7-main", l4_step7_main_worker,
+                       NULL) != 0,
            "step7: create main task failed");
 }
 
@@ -1923,8 +1918,7 @@ static void l4_step8_verify_wl_tree(const char *path) {
     while ((nread = vfs->read(fd, buf, 1024)) > 0) {
       for (int off = 0; off + (int)sizeof(struct ufs_dirent) <= nread;
            off += UFS_DIRENT_SIZE) {
-        const struct ufs_dirent *de =
-            (const struct ufs_dirent *)(buf + off);
+        const struct ufs_dirent *de = (const struct ufs_dirent *)(buf + off);
         if (de->name[0] == '.')
           continue;
         if (strcmp(path, "/") == 0 &&
@@ -2087,8 +2081,7 @@ static void l4_step8_main_worker(void *arg) {
 
     l4_step8_verify_big("/l4e/big.bin", "step8: persisted big.bin mismatch");
     static const char *const l4e_names[] = {
-        ".", "..", "marker", "hello.txt", "hardlink",
-        "h2", "big.bin", "sub"};
+        ".", "..", "marker", "hello.txt", "hardlink", "h2", "big.bin", "sub"};
     l4_step8_check_dir("/l4e", l4e_names, LENGTH(l4e_names),
                        "step8: persisted /l4e entries mismatch");
     static const char *const sub_names[] = {".", "..", "relative.txt"};
@@ -2096,7 +2089,8 @@ static void l4_step8_main_worker(void *arg) {
                        "step8: persisted /l4e/sub entries mismatch");
     l4_step8_check_procf_dev();
 
-    printf("[step8] PERSIST PASS: rebooted same image, workload + files intact\n");
+    printf(
+        "[step8] PERSIST PASS: rebooted same image, workload + files intact\n");
     for (;;)
       yield();
   }
@@ -2114,30 +2108,28 @@ static void l4_step8_main_worker(void *arg) {
 
   int fd = vfs->open("/l4e/marker", O_CREAT | O_RDWR);
   panic_on(fd < 0, "step8: create marker failed");
-  panic_on(vfs->write(fd, (void *)l4_step8_marker,
-                      sizeof(l4_step8_marker) - 1) !=
-               (int)(sizeof(l4_step8_marker) - 1),
-           "step8: write marker failed");
+  panic_on(
+      vfs->write(fd, (void *)l4_step8_marker, sizeof(l4_step8_marker) - 1) !=
+          (int)(sizeof(l4_step8_marker) - 1),
+      "step8: write marker failed");
   panic_on(vfs->close(fd) != 0, "step8: close marker failed");
 
   /* hello + dup 共享 offset / close 独立性 */
   int hfd = vfs->open("/l4e/hello.txt", O_CREAT | O_RDWR);
   panic_on(hfd < 0, "step8: create hello failed");
-  panic_on(vfs->write(hfd, (void *)l4_step8_hello,
-                      sizeof(l4_step8_hello) - 1) !=
-               (int)(sizeof(l4_step8_hello) - 1),
-           "step8: write hello failed");
+  panic_on(
+      vfs->write(hfd, (void *)l4_step8_hello, sizeof(l4_step8_hello) - 1) !=
+          (int)(sizeof(l4_step8_hello) - 1),
+      "step8: write hello failed");
   panic_on(vfs->lseek(hfd, 0, SEEK_SET) != 0, "step8: hello seek failed");
   int dupfd = vfs->dup(hfd);
   panic_on(dupfd < 0, "step8: dup failed");
   char textbuf[32];
   memset(textbuf, 0, sizeof(textbuf));
-  panic_on(vfs->read(hfd, textbuf, 5) != 5 ||
-               memcmp(textbuf, "hello", 5) != 0,
+  panic_on(vfs->read(hfd, textbuf, 5) != 5 || memcmp(textbuf, "hello", 5) != 0,
            "step8: dup read #1 mismatch");
   memset(textbuf, 0, sizeof(textbuf));
-  panic_on(vfs->read(dupfd, textbuf, 4) != 4 ||
-               memcmp(textbuf, " vfs", 4) != 0,
+  panic_on(vfs->read(dupfd, textbuf, 4) != 4 || memcmp(textbuf, " vfs", 4) != 0,
            "step8: dup shared offset mismatch");
   panic_on(vfs->close(hfd) != 0, "step8: close hello failed");
   memset(textbuf, 0, sizeof(textbuf));
@@ -2149,8 +2141,7 @@ static void l4_step8_main_worker(void *arg) {
   /* 硬链接：h1 -> h2 后 unlink h1，h2 仍保留内容 */
   int lfd = vfs->open("/l4e/h1", O_CREAT | O_RDWR);
   panic_on(lfd < 0, "step8: create h1 failed");
-  panic_on(vfs->write(lfd, (void *)l4_step8_link,
-                      sizeof(l4_step8_link) - 1) !=
+  panic_on(vfs->write(lfd, (void *)l4_step8_link, sizeof(l4_step8_link) - 1) !=
                (int)(sizeof(l4_step8_link) - 1),
            "step8: write h1 failed");
   panic_on(vfs->close(lfd) != 0, "step8: close h1 failed");
@@ -2189,10 +2180,10 @@ static void l4_step8_main_worker(void *arg) {
   panic_on(vfs->chdir("sub") != 0, "step8: chdir sub failed");
   fd = vfs->open("relative.txt", O_CREAT | O_RDWR);
   panic_on(fd < 0, "step8: relative create failed");
-  panic_on(vfs->write(fd, (void *)l4_step8_nested,
-                      sizeof(l4_step8_nested) - 1) !=
-               (int)(sizeof(l4_step8_nested) - 1),
-           "step8: relative write failed");
+  panic_on(
+      vfs->write(fd, (void *)l4_step8_nested, sizeof(l4_step8_nested) - 1) !=
+          (int)(sizeof(l4_step8_nested) - 1),
+      "step8: relative write failed");
   panic_on(vfs->close(fd) != 0, "step8: relative close failed");
   panic_on(vfs->chdir("..") != 0, "step8: chdir .. #1 failed");
   panic_on(vfs->chdir("..") != 0, "step8: chdir .. #2 failed");
@@ -2202,8 +2193,7 @@ static void l4_step8_main_worker(void *arg) {
     l4_step8_big[i] = l4_step8_big_byte(i);
   fd = vfs->open("/l4e/big.bin", O_CREAT | O_RDWR);
   panic_on(fd < 0, "step8: create big.bin failed");
-  panic_on(vfs->write(fd, l4_step8_big, STEP8_BIG_SIZE) !=
-               (int)STEP8_BIG_SIZE,
+  panic_on(vfs->write(fd, l4_step8_big, STEP8_BIG_SIZE) != (int)STEP8_BIG_SIZE,
            "step8: write big.bin failed");
   panic_on(vfs->fstat(fd, &st) != 0 || st.type != T_FILE ||
                st.size != STEP8_BIG_SIZE,
@@ -2213,8 +2203,7 @@ static void l4_step8_main_worker(void *arg) {
 
   /* 目录枚举与非法操作 */
   static const char *const l4e_names[] = {
-      ".", "..", "marker", "hello.txt", "hardlink",
-      "h2", "big.bin", "sub"};
+      ".", "..", "marker", "hello.txt", "hardlink", "h2", "big.bin", "sub"};
   l4_step8_check_dir("/l4e", l4e_names, LENGTH(l4e_names),
                      "step8: /l4e entries mismatch");
   static const char *const sub_names[] = {".", "..", "relative.txt"};
@@ -2254,8 +2243,8 @@ static void l4_step8_main_worker(void *arg) {
 }
 
 static void l4_step8_init(void) {
-  panic_on(kmt->create(&l4_step8_main_task, "step8-main",
-                       l4_step8_main_worker, NULL) != 0,
+  panic_on(kmt->create(&l4_step8_main_task, "step8-main", l4_step8_main_worker,
+                       NULL) != 0,
            "step8: create main task failed");
 }
 
